@@ -16,6 +16,9 @@ from .io import (load_single_file,
                  align_frame)
 from .acquisition import resolve_ms_files
 from .trim import ranges_for_file
+from .mass_axis import resolve_mass_axis
+from .eic import extraction_preview, select_preview_features
+from .lockmass import LockMassConfig, correction_factors, fit_lockmass, lockmass_metadata
 from ..util.peak import filter_spectrum, find_cell_peaks
 from ..util.normalize import normalize
 from ..util.annotation import SDFMzSearcher, DEFAULT_ADDUCTS_NEG, DEFAULT_ADDUCTS_POS
@@ -231,9 +234,13 @@ class CyESIData(AnnData):
             configured = self.uns.get("active_cell_filters")
             columns = available if configured is None else list(configured)
         columns = [name for name in columns if name in available]
-        if not columns:
-            return np.ones(self.n_obs, dtype=bool)
-        return np.all(self.obs[columns].to_numpy(dtype=np.uint8) == 1, axis=1)
+        keep = np.ones(self.n_obs, dtype=bool)
+        selected = self.uns.get("analysis_source_files")
+        if selected is not None and "source_file" in self.obs:
+            keep &= self.obs["source_file"].astype("string").isin(selected).to_numpy()
+        if columns:
+            keep &= np.all(self.obs[columns].to_numpy(dtype=np.uint8) == 1, axis=1)
+        return keep
 
     def feature_keep_mask(self, columns=None):
         available = self.feature_filter_columns()
@@ -428,6 +435,9 @@ class CyESIData(AnnData):
         source_file,
         file_meta,
         dtype,
+        preview_rt=None,
+        preview_tic=None,
+        shared_preview=False,
         debug_hook=None,
         progress_callback=None,
         **preprocess_kwargs,
@@ -502,6 +512,11 @@ class CyESIData(AnnData):
             },
             "processing": processing,
         }
+        if preview_rt is not None:
+            preview = extraction_preview(frame_data, preview_rt, result, source_file,
+                                         shared_axis=shared_preview, tic=preview_tic)
+            if preview is not None:
+                uns["eic_preview"] = preview
         return cls(
             X=cell_df.to_numpy(dtype=dtype, copy=False),
             obs=obs,
@@ -537,9 +552,13 @@ class CyESIData(AnnData):
         rt_range=None,
         frame_range=None,
         file_ranges=None,
+        mass_axis=None,
+        lockmass=None,
+        save_eic_preview=True,
         **preprocess_kwargs,
     ):
         """Load one mzML/mzXML/vendor RAW file and return cell-level AnnData."""
+        lockmass = LockMassConfig.from_settings(lockmass)
         reference_mz = reference_mz if reference_mz is not None else ref_mz
         if reference_mz is None:
             raise ValueError("reference_mz is required")
@@ -561,36 +580,54 @@ class CyESIData(AnnData):
         if log_memory:
             _log_memory_usage(f"After loading {Path(file_path).name}")
 
-        report(0.25, "叠加质谱图")
-        summed = sum_spec(
-            exp,
-            mz_range=mz_range,
-            resolution_200=resolution,
-            points_per_fwhm=resample_points_per_fwhm,
-            ms_level=1,
-            intensity_dtype=dtype,
-            **selection,
-        )
-        summed_mz, summed_intensity = summed.get_peaks()
-        summed_mz = np.asarray(summed_mz, dtype=np.float64).copy()
-        summed_intensity = np.asarray(summed_intensity, dtype=dtype).copy()
-        filtered = filter_spectrum(
-            summed,
-            snr_threshold=ms_peak_snr_threshold,
-            dtype=dtype,
-        )
-        mz_list, _ = extract_peaks(
-            filtered,
-            dtype=dtype,
-            mz_dtype=np.float64,
-            prominence_ratio=prominence_ratio,
-            distance=distance,
-            resolution_200=resolution,
-        )
-        if len(mz_list) == 0:
-            raise ValueError("No m/z features were detected in the summed spectrum")
+        if lockmass is not None:
+            report(0.12, f"逐帧 lockmass 校正 · {Path(file_path).name}")
+        calibration = fit_lockmass(exp, lockmass, file_path, selection, resolution,
+                                   lambda fraction, message: report(0.12 + 0.1 * fraction, message))
+        factors = correction_factors(calibration)
+        if mass_axis is None:
+            report(0.25, "叠加质谱图")
+            summed = sum_spec(
+                exp,
+                mz_range=mz_range,
+                resolution_200=resolution,
+                points_per_fwhm=resample_points_per_fwhm,
+                ms_level=1,
+                intensity_dtype=dtype,
+                lockmass_factors=factors,
+                **selection,
+            )
+            summed_mz, summed_intensity = summed.get_peaks()
+            summed_mz = np.asarray(summed_mz, dtype=np.float64).copy()
+            summed_intensity = np.asarray(summed_intensity, dtype=dtype).copy()
+            filtered = filter_spectrum(
+                summed,
+                snr_threshold=ms_peak_snr_threshold,
+                dtype=dtype,
+            )
+            mz_list, _ = extract_peaks(
+                filtered,
+                dtype=dtype,
+                mz_dtype=np.float64,
+                prominence_ratio=prominence_ratio,
+                distance=distance,
+                resolution_200=resolution,
+            )
+            if len(mz_list) == 0:
+                raise ValueError("No m/z features were detected in the summed spectrum")
+            spectrum_data = (summed_mz, summed_intensity)
+            del summed, filtered
+        else:
+            report(0.25, "读取预定义质量轴")
+            mz_list, spectrum_data = resolve_mass_axis(
+                mass_axis, mz_range, dtype=dtype, snr=ms_peak_snr_threshold,
+                resolution=resolution, prominence_ratio=prominence_ratio, distance=distance,
+            )
 
-        report(0.50, f"总谱寻峰: 检测到 {len(mz_list)} 个候选特征")
+        if spectrum_data is None:
+            report(0.50, f"使用清单中的 {len(mz_list)} 个 m/z 目标")
+        else:
+            report(0.50, f"总谱寻峰: 检测到 {len(mz_list)} 个候选特征")
         frame_data, frame_meta = align_frame(
             exp,
             mz_list,
@@ -601,6 +638,8 @@ class CyESIData(AnnData):
             prominence_ratio=prominence_ratio,
             distance=distance,
             resolution_200=resolution,
+            lockmass_factors=factors,
+            collect_tic=save_eic_preview,
             **selection,
         )
         frame_obs = cls._frame_obs(
@@ -610,7 +649,7 @@ class CyESIData(AnnData):
             frame_metadata,
             metadata_by_file,
         )
-        del exp, summed, filtered
+        del exp
         _release_memory_to_os()
 
         report(0.75, "细胞检测与特征定量")
@@ -622,6 +661,8 @@ class CyESIData(AnnData):
             source_file=file_path,
             file_meta=file_meta,
             dtype=dtype,
+            preview_rt=frame_meta.get("rt") if save_eic_preview else None,
+            preview_tic=frame_meta.get("tic"),
             debug_hook=debug_hook,
             progress_callback=lambda value, message: report(
                 0.75 + 0.2 * value, message
@@ -629,17 +670,20 @@ class CyESIData(AnnData):
             ppm_tolerance=ppm_tol,
             **preprocess_kwargs,
         )
-        obj.uns["summed_spectra"] = {
-            Path(file_path).name: {
-                "mz": summed_mz,
-                "intensity": summed_intensity,
-                "candidate_mz": np.asarray(mz_list, dtype=np.float64),
-                "retained_feature_mz": obj.var["mz"].to_numpy(dtype=np.float64),
-                "ms_level": 1,
-                "aggregation": "sum",
-                "mz_range": [float(mz_range[0]), float(mz_range[1])],
+        if calibration is not None:
+            obj.uns["lockmass"] = lockmass_metadata(lockmass, [calibration])
+        if spectrum_data is not None:
+            obj.uns["summed_spectra"] = {
+                Path(file_path).name: {
+                    "mz": spectrum_data[0],
+                    "intensity": spectrum_data[1],
+                    "candidate_mz": np.asarray(mz_list, dtype=np.float64),
+                    "retained_feature_mz": obj.var["mz"].to_numpy(dtype=np.float64),
+                    "ms_level": 1,
+                    "aggregation": "uploaded" if mass_axis is not None else "sum",
+                    "mz_range": [float(mz_range[0]), float(mz_range[1])],
+                }
             }
-        }
         obj.uns["processing"].update(
             {
                 "ppm_tol": float(ppm_tol),
@@ -649,6 +693,8 @@ class CyESIData(AnnData):
                 "mz_range": [float(mz_range[0]), float(mz_range[1])],
             }
         )
+        if mass_axis is not None:
+            obj.uns["processing"]["mass_axis_source"] = "uploaded_spectrum" if spectrum_data is not None else "uploaded_mz_list"
         if log_memory:
             _log_memory_usage(f"After cell extraction {Path(file_path).name}")
         report(1.0, f"完成提取: {obj.n_obs} cells × {obj.n_vars} features")
@@ -680,9 +726,13 @@ class CyESIData(AnnData):
         rt_range=None,
         frame_range=None,
         file_ranges=None,
+        mass_axis=None,
+        lockmass=None,
+        save_eic_preview=True,
         **preprocess_kwargs,
     ):
         """Process a directory using a shared feature axis and bounded memory."""
+        lockmass = LockMassConfig.from_settings(lockmass)
         reference_mz = reference_mz if reference_mz is not None else ref_mz
         if reference_mz is None:
             raise ValueError("reference_mz is required")
@@ -691,79 +741,104 @@ class CyESIData(AnnData):
         if not files:
             raise FileNotFoundError(f"No mzML/mzXML/RAW files found in {dir_path}")
 
-        total_mz = None
-        total_intensity = None
-        file_records = []
-        for file_index, path in enumerate(tqdm(
-            files,
-            desc="Shared axis",
-            unit="file",
-            disable=not show_progress,
-        )):
-            exp, file_meta = load_single_file(
-                str(path), format="auto", msconvert_path=msconvert_path
-            )
-            file_meta = dict(file_meta)
-            file_meta["source_file"] = path.name
-            file_meta["path"] = str(path.resolve())
-            summed = sum_spec(
-                exp,
-                mz_range=mz_range,
-                resolution_200=resolution,
-                points_per_fwhm=resample_points_per_fwhm,
-                ms_level=1,
-                intensity_dtype=dtype,
-                **ranges_for_file(path, file_ranges, rt_range=rt_range, frame_range=frame_range),
-            )
-            mz_grid, intensity = summed.get_peaks()
-            mz_grid = np.asarray(mz_grid, dtype=np.float64)
-            intensity = np.asarray(intensity, dtype=np.float64)
-            if total_mz is None:
-                total_mz = mz_grid.copy()
-                total_intensity = intensity.copy()
-            else:
-                if total_mz.shape != mz_grid.shape or not np.array_equal(total_mz, mz_grid):
-                    intensity = np.interp(
-                        total_mz, mz_grid, intensity, left=0.0, right=0.0
-                    )
-                total_intensity += intensity
-            file_records.append((path, file_meta))
-            del exp, summed, mz_grid, intensity
-            _release_memory_to_os()
-            if progress_callback is not None:
-                progress_callback(
-                    0.4 * (file_index + 1) / len(files),
-                    f"叠加质谱图: {file_index + 1}/{len(files)} files",
-                )
+        calibrations = {}
 
-        shared = oms.MSSpectrum()
-        shared.setMSLevel(1)
-        shared.setRT(0.0)
-        shared.set_peaks(
-            (
-                total_mz.astype(np.float64, copy=False),
-                total_intensity.astype(dtype, copy=False),
+        def file_factors(exp, path, selection, start):
+            if lockmass is None:
+                return None
+            if path not in calibrations:
+                def report(fraction, message):
+                    if progress_callback is not None:
+                        progress_callback(start + 0.08 * fraction / len(files), message)
+                report(0., f"逐帧 lockmass 校正 · {path.name}")
+                calibrations[path] = fit_lockmass(exp, lockmass, path, selection, resolution, report)
+            return correction_factors(calibrations[path])
+
+        if mass_axis is None:
+            total_mz = None
+            total_intensity = None
+            file_records = []
+            for file_index, path in enumerate(tqdm(
+                files,
+                desc="Shared axis",
+                unit="file",
+                disable=not show_progress,
+            )):
+                exp, file_meta = load_single_file(
+                    str(path), format="auto", msconvert_path=msconvert_path
+                )
+                file_meta = dict(file_meta)
+                file_meta["source_file"] = path.name
+                file_meta["path"] = str(path.resolve())
+                selection = ranges_for_file(path, file_ranges, rt_range=rt_range, frame_range=frame_range)
+                summed = sum_spec(
+                    exp,
+                    mz_range=mz_range,
+                    resolution_200=resolution,
+                    points_per_fwhm=resample_points_per_fwhm,
+                    ms_level=1,
+                    intensity_dtype=dtype,
+                    lockmass_factors=file_factors(exp, path, selection, 0.4 * file_index / len(files)),
+                    **selection,
+                )
+                mz_grid, intensity = summed.get_peaks()
+                mz_grid = np.asarray(mz_grid, dtype=np.float64)
+                intensity = np.asarray(intensity, dtype=np.float64)
+                if total_mz is None:
+                    total_mz = mz_grid.copy()
+                    total_intensity = intensity.copy()
+                else:
+                    if total_mz.shape != mz_grid.shape or not np.array_equal(total_mz, mz_grid):
+                        intensity = np.interp(
+                            total_mz, mz_grid, intensity, left=0.0, right=0.0
+                        )
+                    total_intensity += intensity
+                file_records.append((path, file_meta))
+                del exp, summed, mz_grid, intensity
+                _release_memory_to_os()
+                if progress_callback is not None:
+                    progress_callback(
+                        0.4 * (file_index + 1) / len(files),
+                        f"叠加质谱图: {file_index + 1}/{len(files)} files",
+                    )
+
+            shared = oms.MSSpectrum()
+            shared.setMSLevel(1)
+            shared.setRT(0.0)
+            shared.set_peaks(
+                (
+                    total_mz.astype(np.float64, copy=False),
+                    total_intensity.astype(dtype, copy=False),
+                )
             )
-        )
-        shared = filter_spectrum(
-            shared,
-            snr_threshold=ms_peak_snr_threshold,
-            dtype=dtype,
-        )
-        mz_list, _ = extract_peaks(
-            shared,
-            dtype=dtype,
-            mz_dtype=np.float64,
-            prominence_ratio=prominence_ratio,
-            distance=distance,
-            resolution_200=resolution,
-        )
-        if len(mz_list) == 0:
-            raise ValueError("No m/z features were detected in the shared spectrum")
-        shared_spectrum_mz = total_mz.astype(np.float64, copy=True)
-        shared_spectrum_intensity = total_intensity.astype(dtype, copy=True)
-        del shared, total_mz, total_intensity
-        _release_memory_to_os()
+            shared = filter_spectrum(
+                shared,
+                snr_threshold=ms_peak_snr_threshold,
+                dtype=dtype,
+            )
+            mz_list, _ = extract_peaks(
+                shared,
+                dtype=dtype,
+                mz_dtype=np.float64,
+                prominence_ratio=prominence_ratio,
+                distance=distance,
+                resolution_200=resolution,
+            )
+            if len(mz_list) == 0:
+                raise ValueError("No m/z features were detected in the shared spectrum")
+            shared_spectrum_mz = total_mz.astype(np.float64, copy=True)
+            shared_spectrum_intensity = total_intensity.astype(dtype, copy=True)
+            del shared, total_mz, total_intensity
+            _release_memory_to_os()
+            spectrum_data = (shared_spectrum_mz, shared_spectrum_intensity)
+        else:
+            if progress_callback is not None:
+                progress_callback(0.05, "读取预定义质量轴")
+            mz_list, spectrum_data = resolve_mass_axis(
+                mass_axis, mz_range, dtype=dtype, snr=ms_peak_snr_threshold,
+                resolution=resolution, prominence_ratio=prominence_ratio, distance=distance,
+            )
+            file_records = [(path, {}) for path in files]
 
         local_kwargs = dict(preprocess_kwargs)
         local_kwargs.setdefault("show_progress", show_progress)
@@ -781,6 +856,7 @@ class CyESIData(AnnData):
             loaded_meta["source_file"] = path.name
             loaded_meta["path"] = str(path.resolve())
             file_meta.update(loaded_meta)
+            selection = ranges_for_file(path, file_ranges, rt_range=rt_range, frame_range=frame_range)
             frame_data, frame_meta = align_frame(
                 exp,
                 mz_list,
@@ -791,7 +867,9 @@ class CyESIData(AnnData):
                 prominence_ratio=prominence_ratio,
                 distance=distance,
                 resolution_200=resolution,
-                **ranges_for_file(path, file_ranges, rt_range=rt_range, frame_range=frame_range),
+                lockmass_factors=file_factors(exp, path, selection, 0.4 + 0.55 * file_index / len(files)),
+                collect_tic=save_eic_preview and file_index == 0,
+                **selection,
             )
             frame_obs = cls._frame_obs(
                 frame_meta,
@@ -811,6 +889,9 @@ class CyESIData(AnnData):
                     source_file=path,
                     file_meta=file_meta,
                     dtype=dtype,
+                    preview_rt=frame_meta.get("rt") if save_eic_preview and file_index == 0 else None,
+                    preview_tic=frame_meta.get("tic"),
+                    shared_preview=True,
                     progress_callback=(
                         (lambda value, message, index=file_index: progress_callback(
                             0.4
@@ -908,18 +989,25 @@ class CyESIData(AnnData):
                 "feature_snr": combined_snr.to_numpy(dtype=dtype, copy=False)
             },
         )
-        result.uns["summed_spectra"] = {
-            "shared_all_files": {
-                "mz": shared_spectrum_mz,
-                "intensity": shared_spectrum_intensity,
-                "candidate_mz": np.asarray(mz_list, dtype=np.float64),
-                "retained_feature_mz": result.var["mz"].to_numpy(dtype=np.float64),
-                "ms_level": 1,
-                "aggregation": "sum_across_files",
-                "source_files": [path.name for path in files],
-                "mz_range": [float(mz_range[0]), float(mz_range[1])],
+        if "eic_preview" in objects[0].uns:
+            result.uns["eic_preview"] = select_preview_features(objects[0].uns["eic_preview"], dict(zip(all_features, all_features)))
+        if calibrations:
+            result.uns["lockmass"] = lockmass_metadata(lockmass, [calibrations[path] for path in files])
+        if spectrum_data is not None:
+            result.uns["summed_spectra"] = {
+                "shared_all_files": {
+                    "mz": spectrum_data[0],
+                    "intensity": spectrum_data[1],
+                    "candidate_mz": np.asarray(mz_list, dtype=np.float64),
+                    "retained_feature_mz": result.var["mz"].to_numpy(dtype=np.float64),
+                    "ms_level": 1,
+                    "aggregation": "uploaded" if mass_axis is not None else "sum_across_files",
+                    "source_files": [path.name for path in files],
+                    "mz_range": [float(mz_range[0]), float(mz_range[1])],
+                }
             }
-        }
+        if mass_axis is not None:
+            result.uns["processing"]["mass_axis_source"] = "uploaded_spectrum" if spectrum_data is not None else "uploaded_mz_list"
         if progress_callback is not None:
             progress_callback(
                 1.0,
@@ -942,7 +1030,7 @@ class CyESIData(AnnData):
         summing and peak picking per file, then merges all retained features by
         ppm while preserving features unique to individual files.
         """
-        if feature_strategy == "shared":
+        if feature_strategy == "shared" or kwargs.get("mass_axis") is not None:
             return cls.load_from_filelist(dir_path, **kwargs)
         if feature_strategy == "independent":
             return cls.load_from_filelist_independent(
@@ -960,6 +1048,7 @@ class CyESIData(AnnData):
         feature_merge_ppm=10.0,
         show_progress=True,
         progress_callback=None,
+        save_eic_preview=True,
         **kwargs,
     ):
         """Process every file independently and union features by ppm."""
@@ -977,6 +1066,7 @@ class CyESIData(AnnData):
                 cls.load_from_file(
                     path,
                     show_progress=False,
+                    save_eic_preview=save_eic_preview and file_index == 0,
                     progress_callback=(
                         (lambda value, message, index=file_index: progress_callback(
                             0.9
@@ -1115,6 +1205,15 @@ class CyESIData(AnnData):
             },
         )
         result.uns["summed_spectra"] = summed_spectra
+        if "eic_preview" in objects[0].uns:
+            feature_map = {objects[0].var_names[i]: feature_ids[j]
+                           for j, indices in local_maps[0].items() for i in indices}
+            result.uns["eic_preview"] = select_preview_features(objects[0].uns["eic_preview"], feature_map)
+        if "lockmass" in objects[0].uns:
+            result.uns["lockmass"] = {
+                "parameters": objects[0].uns["lockmass"]["parameters"],
+                "files": {str(i): obj.uns["lockmass"]["files"]["0"] for i, obj in enumerate(objects)},
+            }
         return result
 
     def assign_source_metadata(self, metadata_by_file, *, overwrite=False):

@@ -37,6 +37,11 @@ def _process(args):
         "show_progress": not args.quiet,
         "msconvert_path": args.msconvert,
     }
+    if args.lockmass_mz or args.lockmass_positive or args.lockmass_negative:
+        kwargs["lockmass"] = dict(mz=args.lockmass_mz, positive_mz=args.lockmass_positive,
+                                  negative_mz=args.lockmass_negative, search_ppm=args.lockmass_ppm,
+                                  min_hits=args.lockmass_min_hits, min_intensity=args.lockmass_min_intensity,
+                                  agreement_ppm=args.lockmass_agreement_ppm)
     if source.is_dir():
         data = CyESIData.load_from_directory(
             source,
@@ -101,6 +106,13 @@ def build_parser():
         default="union",
     )
     process.add_argument("--ppm", type=float, default=10.0)
+    process.add_argument("--lockmass-mz", type=float, nargs="+", default=[], help="background lock m/z for all MS1 scans")
+    process.add_argument("--lockmass-positive", type=float, nargs="+", default=[], help="positive-mode lock m/z")
+    process.add_argument("--lockmass-negative", type=float, nargs="+", default=[], help="negative-mode lock m/z")
+    process.add_argument("--lockmass-ppm", type=float, default=20.0, help="search half-width in ppm")
+    process.add_argument("--lockmass-agreement-ppm", type=float, default=3.0, help="maximum spread among agreeing locks")
+    process.add_argument("--lockmass-min-hits", type=int, default=1)
+    process.add_argument("--lockmass-min-intensity", type=float, default=0.0)
     process.add_argument("--cell-threshold", type=float, default=5.0)
     process.add_argument("--feature-snr", type=float, default=3.0)
     process.add_argument(

@@ -22,6 +22,47 @@ def write_source(path):
     return experiment
 
 
+@pytest.mark.parametrize("spectrum", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_uploaded_axis_skips_summing_but_extracts_original_frames(tmp_path, monkeypatch, spectrum, batch):
+    import scMM.file.data as module
+    from scMM.file.data import CyESIData
+    from scMM.file.mass_axis import read_mass_axis
+
+    source = tmp_path / "source.mzML"
+    write_source(source)
+    content = b"m/z\n200\n"
+    if spectrum:
+        masses = np.linspace(199.98, 200.02, 201)
+        signal = np.exp(-.5 * ((masses - 200) / .001) ** 2) * 1000
+        content = ("mz,intensity\n" + "\n".join(f"{x:.8f},{y:.8f}" for x, y in zip(masses, signal))).encode()
+    axis = read_mass_axis(content, spectrum=spectrum)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A supplied mass axis should bypass frame summing")
+
+    def cells(cls, frame, obs, **kwargs):
+        assert obs.frame_id.tolist() == [2, 4]
+        np.testing.assert_allclose(frame.to_numpy().ravel(), [3., 5.])
+        var = pd.DataFrame({"mz": frame.columns.astype(float)}, index=frame.columns.astype(str))
+        return cls(X=frame.to_numpy(), obs=obs, var=var, layers={"feature_snr": frame.to_numpy()},
+                   uns={"processing": {}})
+
+    monkeypatch.setattr(module, "sum_spec", unexpected)
+    monkeypatch.setattr(CyESIData, "_from_aligned_frames", classmethod(cells))
+    kw = dict(reference_mz=[200.], mass_axis=axis, mz_range=(199.9, 200.1), rt_range=(30, 120),
+              ms_peak_snr_threshold=0, log_memory=False, show_progress=False)
+    if batch:
+        second = tmp_path / "second.mzML"
+        write_source(second)
+        result = CyESIData.load_from_directory([source, second], feature_strategy="independent", **kw)
+    else:
+        result = CyESIData.load_from_file(source, **kw)
+    assert result.n_obs == (4 if batch else 2)
+    assert result.uns["processing"]["mass_axis_source"] == ("uploaded_spectrum" if spectrum else "uploaded_mz_list")
+    assert bool(result.uns.get("summed_spectra")) == spectrum
+
+
 def test_selection_filters_time_and_frames_without_renumbering(tmp_path):
     exp = write_source(tmp_path / "source.mzML")
     assert [i for i, _ in selected_frames(exp, rt_range=(30, 120), frame_range=(1, 4))] == [2, 4]
@@ -97,10 +138,14 @@ page_data()
     next(w for w in app.radio if w.label == "裁剪方式").set_value("时间与帧序号").run()
     next(w for w in app.slider if w.label.startswith("保留时间")).set_value((.5, 2.))
     next(w for w in app.slider if w.label.startswith("保留原始帧")).set_value((2, 4))
+    app.selectbox(key="mass_axis_mode").set_value("上传 m/z 清单").run()
+    app.file_uploader(key="mass_axis_upload").set_value(("axis.csv", b"mz\n200\n", "text/csv")).run()
     next(b for b in app.button if b.label == "开始峰提取").click().run()
     assert not app.exception and not app.error
     assert configs[0].file_ranges[str(source)]["frame_range"] == [2, 4]
     assert configs[0].file_ranges[str(source)]["rt_range"] == [30., 120.]
+    np.testing.assert_array_equal(configs[0].mass_axis[0], [200.])
+    assert configs[0].mass_axis[1] is None
     assert not any("裁剪输出" in w.label for w in app.text_input)
 
 

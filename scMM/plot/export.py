@@ -8,6 +8,8 @@ import matplotlib as mpl
 import numpy as np
 from matplotlib.figure import Figure
 
+from .heatmap import colorbar_title, heatmap_limits
+
 
 def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
                   font_family="sans-serif", font_size=10, title="", xlabel="", ylabel="",
@@ -27,6 +29,11 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
         params.pop("figure")
         from .correlation import render_correlations
         return render_correlations(figure, **params)
+    if isinstance(figure.layout.meta, dict) and figure.layout.meta.get("scmm_plot") == "annotated_heatmap":
+        params = locals().copy()
+        params.pop("figure")
+        from .heatmap import render_heatmap
+        return render_heatmap(figure, **params)
     with mpl.rc_context({"font.family": font_family, "font.size": font_size, "svg.fonttype": "none"}):
         metadata = figure.layout.meta if isinstance(figure.layout.meta, dict) else {}
         group_colors = distribution_colors if distribution_colors is not None else metadata.get("scmm_distribution_colors", {})
@@ -88,6 +95,17 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
             pair = (getattr(trace, "xaxis", None) or "x", getattr(trace, "yaxis", None) or "y")
             ax = axes[pair]
             name = trace.name or ""
+            trace_meta = trace.meta if isinstance(trace.meta, dict) else {}
+            if trace_meta.get("scmm_hover_only"):
+                continue
+            if trace_meta.get("scmm_colorbar_only"):
+                marker_scale = trace.marker
+                colormap = mpl.colormaps[trace_meta["scmm_colorbar_only"]]
+                scale = mpl.cm.ScalarMappable(norm=mpl.colors.Normalize(marker_scale.cmin, marker_scale.cmax),
+                                             cmap=colormap)
+                canvas.colorbar(scale, ax=ax, location="bottom", shrink=.52, aspect=35, pad=.035,
+                                label=marker_scale.colorbar.title.text, ticks=marker_scale.colorbar.tickvals)
+                continue
             raw_x, raw_y = getattr(trace, "x", None), getattr(trace, "y", None)
             x = list(raw_x) if raw_x is not None else []
             y = list(raw_y) if raw_y is not None else []
@@ -171,11 +189,11 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
                     ax.fill_between(np.asarray(x, dtype=float), previous[pair], np.asarray(y, dtype=float), color=color, alpha=.2)
                 if "lines" in mode:
                     dash = getattr(trace.line, "dash", None)
-                    ax.plot(x, y, linewidth=line_width, alpha=alpha, color=color,
+                    ax.plot(x, y, linewidth=line_width * trace_meta.get("scmm_line_scale", 1),
+                            alpha=alpha * trace_meta.get("scmm_alpha_scale", 1), color=color,
                             linestyle="--" if dash in {"dash", "dot", "dashdot"} else "-", label=name)
                 if "markers" in mode:
                     colors = getattr(trace.marker, "color", None)
-                    trace_meta = trace.meta if isinstance(trace.meta, dict) else {}
                     if "scmm_color_values" in trace_meta:
                         colors = np.asarray(trace_meta["scmm_color_values"], dtype=float)
                     numeric_colors = isinstance(colors, (list, tuple, np.ndarray)) and np.asarray(colors).dtype.kind in "fiu"
@@ -191,16 +209,32 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
                             norm = mpl.colors.LogNorm(vmin=low, vmax=high) if meta["scmm_color_scale"] == "log10" else mpl.colors.SymLogNorm(
                                 linthresh=meta.get("scmm_linthresh", 1.0), vmin=low, vmax=high, base=10)
                     scatter_x = np.asarray(x, dtype=float) + rng.uniform(-jitter, jitter, len(x)) if categories[pair] else x
-                    scatter = ax.scatter(scatter_x, y, s=marker_size, alpha=alpha, marker=marker,
+                    recommended = trace_meta.get("scmm_recommended_setting", False)
+                    area = marker_size * np.asarray(trace_meta.get("scmm_marker_area", 2 if recommended else 1))
+                    outline = trace_meta.get("scmm_marker_outline", False)
+                    scatter = ax.scatter(scatter_x, y, s=area,
+                                         alpha=alpha * trace_meta.get("scmm_alpha_scale", 1),
+                                         marker=trace_meta.get("scmm_marker_symbol", "D" if recommended else marker),
+                                         zorder=3 if recommended or outline else 1,
                                          c=colors if numeric_colors else [color], cmap=cmap if numeric_colors else None,
                                          norm=norm,
-                                         linewidths=line_width * .3, label=name)
+                                         linewidths=line_width * .3,
+                                         edgecolors="white" if outline else None,
+                                         label="_nolegend_" if "lines" in mode or trace.showlegend is False else name)
+                    error = trace.error_x
+                    if error.array is not None:
+                        right = np.asarray(error.array, dtype=float)
+                        left = np.asarray(error.arrayminus, dtype=float) if error.arrayminus is not None else right
+                        ax.errorbar(scatter_x, y, xerr=np.vstack((left, right)), fmt="none", color=color,
+                                    linewidth=line_width, capsize=2, zorder=0)
                     if numeric_colors:
-                        canvas.colorbar(scatter, ax=ax, label=meta.get("scmm_color_label") or "")
+                        canvas.colorbar(scatter, ax=ax, label=meta.get("scmm_color_label") or colorbar_title(figure, trace.marker))
                 if "text" in mode and trace.text is not None:
                     for xx, yy, text in zip(x, y, trace.text):
                         if text:
-                            ax.annotate(clean(text), (xx, yy), fontsize=label_size)
+                            offset = trace_meta.get("scmm_text_offset", 0)
+                            ax.annotate(clean(text), (xx, yy), xytext=(0, offset), textcoords="offset points",
+                                        ha="center" if offset else "left", fontsize=label_size)
                 previous[pair] = np.asarray(y, dtype=float) if y and all(v is not None for v in y) else y
             elif trace.type == "histogram":
                 related = [t for t in figure.data if t.type == "histogram" and (t.xaxis or "x", t.yaxis or "y") == pair]
@@ -209,13 +243,19 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
                 ax.hist(x, bins=edges, alpha=alpha, color=color, label=name)
             elif trace.type == "bar":
                 bar_width = getattr(trace, "width", None)
-                ax.bar(x, y, width=bar_width if bar_width is not None else .8,
-                       color=color, alpha=trace.opacity if trace.opacity is not None else alpha, label=name)
+                opacity = trace.opacity if trace.opacity is not None else alpha
+                if trace.orientation == "h":
+                    ax.barh(y, x, height=bar_width if bar_width is not None else .8,
+                            left=trace.base, xerr=trace.error_x.array, color=color, alpha=opacity, label=name)
+                else:
+                    ax.bar(x, y, width=bar_width if bar_width is not None else .8, bottom=trace.base,
+                           color=color, alpha=opacity, label=name)
             elif trace.type == "heatmap":
                 z = np.asarray(trace.z, dtype=float)
-                image = ax.imshow(z, cmap=cmap, aspect="auto", vmin=trace.zmin, vmax=trace.zmax,
+                vmin, vmax = heatmap_limits(figure, trace)
+                image = ax.imshow(z, cmap=cmap, aspect="auto", vmin=vmin, vmax=vmax,
                                   interpolation="nearest", origin="upper")
-                canvas.colorbar(image, ax=ax)
+                canvas.colorbar(image, ax=ax, label=colorbar_title(figure, trace))
                 if x: ax.set_xticks(range(len(x)), x)
                 if y: ax.set_yticks(range(len(y)), y)
                 if getattr(trace, "texttemplate", None):
@@ -257,6 +297,8 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
                     ax.axvline(shape.x0, color="#666666", linestyle="--", linewidth=line_width)
                 elif yref == pair[1] and xref == pair[0] + " domain" and shape.y0 == shape.y1:
                     ax.axhline(shape.y0, color="#666666", linestyle="--", linewidth=line_width)
+        for start, end in metadata.get("scmm_cell_windows", ()):
+            axes[("x", "y")].axvspan(start, end, color="#8ab7cd", alpha=.24, linewidth=0, zorder=0)
         for pair, ax in axes.items():
             if ax in pie_axes:
                 ax.set_axis_off()
@@ -287,6 +329,8 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
             if yscale != "linear": ax.set_yscale(yscale)
             if xlim: ax.set_xlim(*xlim)
             if ylim: ax.set_ylim(*ylim)
+            if metadata.get("scmm_equal_aspect"):
+                ax.set_aspect("equal", adjustable="box")
             if metadata.get("scmm_plot") == "distribution":
                 from .distribution import draw_comparisons
                 records = [row for row in metadata.get("scmm_comparisons", [])
@@ -298,7 +342,14 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
             if grid: ax.grid(True, alpha=.25)
             else: ax.grid(False)
             if legend and ax.get_legend_handles_labels()[0]:
-                ax.legend(loc=legend_location, fontsize=legend_size)
+                if metadata.get("scmm_legend_below") and legend_location == "best":
+                    ax.legend(loc="upper center", bbox_to_anchor=(.5, -.22), ncols=min(4, len(ax.get_legend_handles_labels()[0])),
+                              fontsize=legend_size, title=figure.layout.legend.title.text, frameon=False)
+                elif metadata.get("scmm_legend_outside") and legend_location == "best":
+                    ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1), fontsize=legend_size,
+                              title=figure.layout.legend.title.text, frameon=False)
+                else:
+                    ax.legend(loc=legend_location, fontsize=legend_size, title=figure.layout.legend.title.text)
         canvas.suptitle(clean(title), fontsize=title_size)
         from .ticks import tidy_numeric_ticks
         tidy_numeric_ticks(canvas)

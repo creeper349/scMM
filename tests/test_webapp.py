@@ -96,6 +96,46 @@ def test_background_training_commits_model_and_report():
     assert app.session_state.supervised is not None
     assert not app.session_state.result_table.empty
     assert app.session_state.background_job is None
+    assert app.session_state.supervised.feature_importance_[0] == "coefficients"
+    assert app.button(key="ml_feature_importance_export_open")
+
+
+def test_embedding_switches_to_loadings_with_eigenvalue_shares():
+    import json
+
+    app = _assert_page_renders("page_discovery", with_data=True)
+    next(button for button in app.button if button.label == "运行降维").click().run()
+    app.radio(key="linear_view_X_pca").set_value("特征载荷图").run()
+    assert not app.exception and not app.error
+    figure = json.loads(app.get("plotly_chart")[0].proto.spec)
+    assert figure["layout"]["title"]["text"] == "特征载荷图"
+    assert figure["layout"]["xaxis"]["title"]["text"].startswith("PC1 (")
+    assert figure["layout"]["yaxis"]["title"]["text"].endswith("%)")
+    assert any("varm['PCs']" in element.value for element in app.code)
+    app.button(key="loading_X_pca_export_open").click().run()
+    assert app.text_input(key="loading_X_pca_title").value == "Feature loading plot"
+    app.button(key="loading_X_pca_export_open").click()
+    app.button(key="loading_X_pca_preview").click().run()
+    svg = app.session_state.loading_X_pca_matplotlib_preview["payload"]
+    assert b"Feature loading plot" in svg and b"PC1 (" in svg
+
+
+def test_plsda_training_renders_loadings_and_label_permutation_test():
+    app = _assert_page_renders("page_analysis", with_data=True)
+    next(widget for widget in app.selectbox if widget.label == "模型").set_value("plsda").run()
+    app.number_input(key="ml_pls_permutations").set_value(7)
+    next(widget for widget in app.number_input if widget.label == "CV folds").set_value(2)
+    next(button for button in app.button if button.label == "训练、交叉验证并生成质控").click().run()
+    assert not app.exception and not app.error
+    assert app.session_state.supervised.feature_importance_[0] == "loadings"
+    record = app.session_state.data.uns["X_plsda_linear"]
+    assert len(record["permutation_test"]["scores"]) == 7
+    for key, title in [("ml_feature_importance", b"PLS-DA feature loadings"), ("plsda_permutation", b"PLS-DA permutation test")]:
+        app.button(key=f"{key}_export_open").click().run()
+        app.button(key=f"{key}_export_open").click()
+        app.button(key=f"{key}_preview").click().run()
+        assert not app.exception and not app.error
+        assert title in app.session_state[f"{key}_matplotlib_preview"]["payload"]
 
 
 def test_subpages_render_without_data():
@@ -328,21 +368,45 @@ def test_heatmap_actions_for_cells_features_and_files():
     app.run()
     assert not app.exception
     assert "correlation_heatmap_result" in app.session_state
+    app.number_input(key="correlation_heatmap_color_vmin").set_value(-.5)
+    app.number_input(key="correlation_heatmap_color_vmax").set_value(.5).run()
+    import json
+    figure = next(json.loads(chart.proto.spec) for chart in app.get("plotly_chart")
+                  if chart.key == "correlation_heatmap_plotly")
+    heatmap = next(trace for trace in figure["data"] if trace["type"] == "heatmap")
+    assert (heatmap["zmin"], heatmap["zmax"]) == (-.5, .5)
+    app.button(key="correlation_heatmap_export_open").click().run()
+    assert app.number_input(key="correlation_heatmap_export_color_vmin").value == -.5
+    assert app.number_input(key="correlation_heatmap_export_color_vmax").value == .5
+    app.number_input(key="correlation_heatmap_export_color_vmin").set_value(-.25)
+    app.number_input(key="correlation_heatmap_export_color_vmax").set_value(.25)
+    app.button(key="correlation_heatmap_export_open").click()
+    app.button(key="correlation_heatmap_preview").click().run()
+    assert not app.exception and not app.error
+    assert b"<text" in app.session_state["correlation_heatmap_matplotlib_preview"]["payload"]
 
     next(widget for widget in app.multiselect if widget.key == "differential_features").set_value(["0", "1", "2"])
+    app.multiselect(key="differential_annotation_keys").set_value(["group", "source_file"])
+    app.checkbox(key="differential_cluster_columns").uncheck()
     next(button for button in app.button if button.key == "differential_run").click()
     app.run()
     assert not app.exception
     assert "differential_heatmap_result" in app.session_state
+    annotated, _ = app.session_state.differential_heatmap_result
+    assert [track["name"] for track in annotated.layout.meta["scmm_heatmap_tracks"]] == ["group", "source_file"]
+    assert app.number_input(key="differential_heatmap_color_vmin").value is None
+    assert app.number_input(key="differential_heatmap_color_vmax").value is None
 
     qc = _assert_page_renders("page_preprocess", with_data=True)
     next(button for button in qc.button if button.key == "file_qc_run").click()
     qc.run()
     assert not qc.exception
     assert "file_qc_heatmap_result" in qc.session_state
+    assert qc.number_input(key="file_qc_heatmap_color_vmin").value == 0.
+    assert qc.number_input(key="file_qc_heatmap_color_vmax").value == 1.
 
 
-def test_shap_ui_displays_all_three_plot_types():
+def test_shap_ui_displays_all_plot_types_with_redraw():
     script = '''
 import streamlit as st
 import numpy as np
@@ -353,8 +417,8 @@ from scMM.webapp import _render_shap_plots
 if "shap_analyzer" not in st.session_state:
     rng = np.random.default_rng(2)
     data = CyESIData(X=rng.random((50, 4)).astype("float32"),
-        obs=pd.DataFrame({"group": ["a"] * 25 + ["b"] * 25}, index=[str(i) for i in range(50)]),
-        var=pd.DataFrame(index=["f0", "f1", "f2", "f3"]))
+        obs=pd.DataFrame({"group": ["a"] * 25 + ["b"] * 25}, index=[str(10 + i * 5) for i in range(50)]),
+        var=pd.DataFrame(index=["101.00115", "102.95623", "760.58508", "761.01176"]))
     analyzer = SupervisedAnalyzer(data, "group")
     analyzer.evaluate("logistic", cv=2)
     analyzer.explain_shap(max_background=8, max_samples=6)
@@ -362,11 +426,32 @@ if "shap_analyzer" not in st.session_state:
 _render_shap_plots(st, st.session_state.shap_analyzer)
 '''
     app = AppTest.from_string(script, default_timeout=30).run()
-    for kind in ["蜂群图", "特征重要性条形图", "特征依赖图"]:
+    import json
+
+    for kind in ["蜂群图", "特征重要性条形图", "特征依赖图", "单细胞瀑布图", "SHAP 贡献热图"]:
         app.selectbox(key="shap_plot_kind").set_value(kind).run()
-        assert not app.exception
-        assert not app.error
-        assert len(app.get("image")) == 1
+        assert not app.exception and not app.error
+        assert len(app.get("plotly_chart")) == 1
+        figure = json.loads(app.get("plotly_chart")[0].proto.spec)
+        trace, layout = figure["data"][0], figure["layout"]
+        if trace["type"] in {"bar", "waterfall", "heatmap"}:
+            assert layout["yaxis"]["type"] == "category"
+            assert layout["yaxis"]["categoryarray"] == trace["y"]
+            assert layout["yaxis"]["autorange"] == "reversed"
+        if trace["type"] == "waterfall":
+            assert trace["y"][0] == "Baseline" and trace["y"][-1] == "Output"
+            assert trace["measure"][0] == "absolute" and trace["measure"][-1] == "total"
+        if trace["type"] == "heatmap":
+            assert layout["xaxis"]["type"] == "category"
+            assert trace["zmin"] < 0 < trace["zmax"]
+        if kind == "特征依赖图":
+            app.selectbox(key="shap_dependence_color").set_value("760.58508").run()
+            assert '"title":{"text":"760.58508"}' in app.get("plotly_chart")[0].proto.spec
+            app.button(key="shap_dependence_export_open").click().run()
+            app.button(key="shap_dependence_export_open").click()
+            app.button(key="shap_dependence_preview").click().run()
+            assert not app.error and not app.exception
+            assert b"<text" in app.session_state["shap_dependence_matplotlib_preview"]["payload"]
 
 
 def test_sidebar_layer_selection_and_processing():

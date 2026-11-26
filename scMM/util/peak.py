@@ -134,6 +134,7 @@ def find_cell_peaks(
     n_jobs: int = 1,
     feature_block_size: int = 256,
     return_full_baseline: bool = False,
+    return_feature_diagnostics: bool = False,
     show_progress: bool = True,
     progress_callback=None,
     **filter_kwargs,
@@ -146,6 +147,10 @@ def find_cell_peaks(
     estimated from frames outside every detected cell, and a feature is retained
     in a cell only when its baseline-corrected apex divided by that noise standard
     deviation exceeds feature_snr_threshold.
+
+    With return_feature_diagnostics, feature_noise and feature_apex_frames
+    cover all input feature columns, including those removed by zero filtering.
+    Feature apex frames are zero-based row positions in data.
     """
     del n_jobs
     output_dtype = np.dtype(dtype)
@@ -229,6 +234,8 @@ def find_cell_peaks(
 
     _, n_features = X.shape
     baseline_full = np.empty_like(X) if return_full_baseline else None
+    noise_full = np.empty(X.shape, dtype=np.float64) if return_feature_diagnostics else None
+    apex_frames = np.empty((n_cells, n_features), dtype=np.int64) if return_feature_diagnostics else None
     cell_matrix = np.zeros((n_cells, n_features), dtype=output_dtype)
     feature_snr = np.zeros((n_cells, n_features), dtype=output_dtype)
     non_cell = (~cell_mask).astype(np.float64)[:, None]
@@ -287,6 +294,8 @@ def find_cell_peaks(
         noise = np.where(
             (count > 1) & (noise > eps), noise, global_noise[None, :]
         )
+        if noise_full is not None:
+            noise_full[:, col_start:col_stop] = noise
 
         for cell_i, slc in enumerate(window_slices):
             corrected_window = residual[slc]
@@ -296,6 +305,8 @@ def find_cell_peaks(
                 corrected_window[apex_local, feature_index], 0.0
             )
             absolute_apex = slc.start + apex_local
+            if apex_frames is not None:
+                apex_frames[cell_i, col_start:col_stop] = absolute_apex
             local_noise = noise[absolute_apex, feature_index]
             snr = corrected_apex / np.maximum(local_noise, eps)
             detected = snr >= float(feature_snr_threshold)
@@ -323,7 +334,7 @@ def find_cell_peaks(
         copy=False,
     )
 
-    return {
+    result = {
         "cell_df": cell_df,
         "cell_mask": cell_mask,
         "labeled_mask": labeled_mask,
@@ -340,3 +351,6 @@ def find_cell_peaks(
         "zero_fraction": pd.Series(zero_fraction_values, index=data.columns),
         "kept_columns": pd.Series(keep_mask, index=data.columns),
     }
+    if return_feature_diagnostics:
+        result.update(feature_noise=noise_full, feature_apex_frames=apex_frames)
+    return result

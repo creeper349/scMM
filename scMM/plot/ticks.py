@@ -18,6 +18,8 @@ def tidy_numeric_ticks(figure):
         for axis in [ax.xaxis, ax.yaxis]:
             if not axis.get_visible():
                 continue
+            if not len(axis.get_majorticklocs()):
+                continue
             formatter = axis.get_major_formatter()
             if not isinstance(formatter, (ticker.ScalarFormatter, ticker.LogFormatter)):
                 continue

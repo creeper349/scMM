@@ -10,6 +10,7 @@ import sys
 import tempfile
 import traceback
 import zipfile
+from contextlib import nullcontext
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -90,7 +91,6 @@ def _state(st):
         "tasks": [],
         "result_table": pd.DataFrame(),
         "supervised": None,
-        "network": None,
         "differential_result": pd.DataFrame(),
         "differential_context": None,
         "preview_chrom": None,
@@ -513,11 +513,13 @@ def _matrix_frame(data, rows, columns):
     )
 
 
-def _matplotlib_plotly_bytes(figure, **params):
+def _matplotlib_plotly_bytes(figure, *, redraw=None, **params):
+    from scMM.i18n import localize_figure
     from scMM.plot.export import render_figure
 
-    from scMM.i18n import localize_figure
-    return render_figure(localize_figure(figure), **params)
+    figure = localize_figure(figure, english_export=True)
+    params.setdefault("title", figure.layout.title.text or "")
+    return (redraw or render_figure)(figure, **params)
 
 
 def _image_filename(key, file_format, *, figure=None, title=""):
@@ -528,7 +530,7 @@ def _image_filename(key, file_format, *, figure=None, title=""):
         "differential_volcano": "差异分析火山图", "differential_distribution": "差异特征分布图",
         "targeted_distribution": "靶向特征组间比较", "differential_heatmap": "差异特征热图",
         "correlation_heatmap": "特征相关性热图", "file_qc_heatmap": "文件质控热图",
-        "feature_network": "特征相关性网络", "numeric_association": "相关性散点图",
+        "numeric_association": "相关性图",
         "correlation_distribution": "特征相关系数分布图",
         "supervised_roc": "ROC", "supervised_latent": "监督学习得分图",
         "precision_recall": "PR曲线", "calibration": "校正曲线", "confusion_matrix": "混淆矩阵",
@@ -536,6 +538,8 @@ def _image_filename(key, file_format, *, figure=None, title=""):
         "annotation_cell_spectrum": "辅助注释细胞帧叠加谱",
     }
     label = labels.get(key, key)
+    if key.startswith(("processed_eic_", "processed_chrom_", "preview_chromatogram_", "preview_cell_extraction_")):
+        label = "色谱图"
     if key.startswith("embedding_"):
         label = key.removeprefix("embedding_").removeprefix("X_").upper() + "降维图"
     parts = [label]
@@ -580,14 +584,50 @@ def _save_image(st, payload, default_filename):
         st.error(f"图片保存失败：{exc}")
 
 
-def _plotly_with_export(st, figure, key, *, container=None, height=None, render=True):
+def _heatmap_color_controls(st, figure, key, *, configured=False):
+    from scMM.plot.heatmap import heatmap_limits, with_heatmap_limits
+
+    vmin, vmax = heatmap_limits(figure)
+    left, right = st.columns(2)
+    limits = []
+    for column, name, label, fallback in (
+        (left, "vmin", "色标最小值（vmin）", vmin),
+        (right, "vmax", "色标最大值（vmax）", vmax),
+    ):
+        value, help_text = _parameter(f"heatmap.{name}", None)
+        default = value if configured and value is not None else fallback
+        limits.append(column.number_input(label, value=float(default) if default is not None else None,
+                                           format="%.6g", help=help_text, key=f"{key}_{name}"))
+    return with_heatmap_limits(figure, *limits)
+
+
+def _plotly_with_export(st, figure, key, *, container=None, height=None, render=True, redraw=None):
+    """Render a chart and return the figure with its display settings applied."""
+    from scMM.i18n import english_plot_label
     from scMM.plot.interaction import constrain_zoom
-    constrain_zoom(figure)
+    if redraw is None:
+        constrain_zoom(figure)
     target = container or st
+    is_heatmap = any(trace.type == "heatmap" for trace in figure.data)
+    if is_heatmap:
+        try:
+            figure = _heatmap_color_controls(target, figure, f"{key}_color", configured=True)
+        except ValueError as exc:
+            target.error(str(exc))
+            return
     if render:
-        target.plotly_chart(figure, use_container_width=True, key=f"{key}_plotly", height=height or "content")
+        target.plotly_chart(figure, width="stretch", key=f"{key}_plotly", height=height or "content")
     if not target.button("图片导出", key=f"{key}_export_open"):
-        return
+        return figure
+
+    default_titles = {
+        "preview_chromatogram": "TIC and EIC chromatograms",
+        "preview_cell_extraction": "Cell extraction preview",
+        "cell_gate": "Cell gating",
+        "differential_distribution": "Differential feature distributions",
+    }
+    metadata = figure.layout.meta if isinstance(figure.layout.meta, dict) else {}
+    default_title = metadata.get("scmm_export_title") or english_plot_label(figure.layout.title.text) or default_titles.get(key, "")
 
     @st.dialog("图片设置与预览", width="large")
     def export_dialog():
@@ -597,77 +637,123 @@ def _plotly_with_export(st, figure, key, *, container=None, height=None, render=
             file_format = a.selectbox("格式", ["svg", "png"], key=f"{key}_format")
             dpi = b.number_input("DPI", 72, 1200, 300, key=f"{key}_dpi")
             width = a.number_input("宽度（inch）", 2.0, 30.0, 8.0, .5, key=f"{key}_width")
-            height_value = b.number_input("高度（inch）", 2.0, 30.0, 6.0, .5, key=f"{key}_height")
+            suggested_height = max(6., (figure.layout.height or 600) / 100) if redraw else 6.
+            default_height = min(30., float(metadata.get("scmm_export_height", suggested_height)))
+            height_value = b.number_input("高度（inch）", 2.0, 30.0, default_height, .5, key=f"{key}_height")
             font_family = a.selectbox("字体", ["Arial", "Times New Roman", "SimHei", "Microsoft YaHei", "sans-serif"], key=f"{key}_font")
             font_size = b.number_input("刻度字号", 6.0, 40.0, 10.0, 1.0, key=f"{key}_fontsize")
-            title = st.text_input("标题", value=figure.layout.title.text or "", key=f"{key}_title")
-            xlabel = st.text_input("X 轴标题", value=figure.layout.xaxis.title.text or "", key=f"{key}_xlabel")
-            ylabel = st.text_input("Y 轴标题", value=figure.layout.yaxis.title.text or "", key=f"{key}_ylabel")
-            with st.expander("点、线、分布与坐标细节", expanded=True):
+            title = st.text_input("标题", value=default_title, key=f"{key}_title")
+            def common_axis_title(dimension):
+                titles = {english_plot_label(figure.layout[name].title.text) or ""
+                          for name in figure.layout if name.startswith(dimension + "axis")}
+                return titles.pop() if len(titles) == 1 else ""
+            xlabel = st.text_input("X 轴标题", value=common_axis_title("x"), key=f"{key}_xlabel")
+            ylabel = st.text_input("Y 轴标题", value=common_axis_title("y"), key=f"{key}_ylabel")
+            if redraw is None:
+                with st.expander("点、线、分布与坐标细节", expanded=True):
+                    a, b = st.columns(2)
+                    marker_size = a.number_input("点面积（pt²）", 0.1, 1000.0, 20.0, key=f"{key}_markersize")
+                    line_width = b.number_input("线宽（pt）", 0.1, 20.0, 1.5, .1, key=f"{key}_linewidth")
+                    markers = ["o", ".", "s", "^", "D", "x", "+"]
+                    cell_frames = key.startswith(("processed_eic_", "preview_chromatogram_", "preview_cell_extraction_"))
+                    marker = a.selectbox("点形状", markers, index=markers.index("x") if cell_frames else 0,
+                                         key=f"{key}_marker")
+                    alpha_default = .75 if isinstance(figure.layout.meta, dict) and figure.layout.meta.get("scmm_plot") == "volcano" else .8
+                    alpha = b.number_input("透明度", .05, 1.0, alpha_default, .05, key=f"{key}_alpha")
+                    active_color = None
+                    if key == "cell_gate" and figure.layout.meta.get("scmm_color_label") == "status":
+                        active_color = a.color_picker("active 细胞颜色", value="#2563eb", key=f"{key}_active_color")
+                    cmap_options = ["viridis", "plasma", "inferno", "magma", "cividis", "turbo", "RdBu", "RdBu_r", "Spectral", "Spectral_r", "coolwarm", "tab20"]
+                    original_cmap = (figure.layout.meta or {}).get("scmm_cmap", "viridis") if isinstance(figure.layout.meta, dict) else "viridis"
+                    cmap_index = next((i for i, name in enumerate(cmap_options) if name.lower() == str(original_cmap).lower()), 0)
+                    cmap = a.selectbox("cmap", cmap_options, index=cmap_index, key=f"{key}_cmap")
+                    jitter = b.number_input("散点水平抖动", 0.0, .5, .08, .01, key=f"{key}_jitter")
+                    violin_width = a.number_input("小提琴/箱体宽度", .1, 1.5, .75, .05, key=f"{key}_violin_width")
+                    bins = b.number_input("直方图箱数", 5, 500, 40, key=f"{key}_bins")
+                    label_size = a.number_input("轴标题与标注字号", 6, 40, 10, key=f"{key}_label_size")
+                    annotation_size = None
+                    if isinstance(figure.layout.meta, dict) and figure.layout.meta.get("scmm_plot") == "volcano":
+                        annotation_size = b.number_input("火山图标注字号（pt）", 6., 48.,
+                                                        float(figure.layout.meta.get("scmm_volcano_annotation_size", 10.)),
+                                                        key=f"{key}_annotation_size")
+                    if isinstance(figure.layout.meta, dict) and figure.layout.meta.get("scmm_plot") == "correlation_distribution":
+                        annotation_size = b.number_input("相关图标注字号（pt）", 6., 48.,
+                                                        float(figure.layout.meta.get("scmm_annotation_size", 10.)),
+                                                        key=f"{key}_annotation_size")
+                    title_size = b.number_input("标题字号", 6, 48, 12, key=f"{key}_title_size")
+                    legend_size = a.number_input("图例字号", 6, 40, 9, key=f"{key}_legend_size")
+                    legend_location = b.selectbox("图例位置", ["best", "upper right", "upper left", "lower right", "lower left"], key=f"{key}_legend_location")
+                    xscale = a.selectbox("X 轴尺度", ["linear", "log", "symlog"], key=f"{key}_xscale")
+                    yscale = b.selectbox("Y 轴尺度", ["linear", "log", "symlog"], key=f"{key}_yscale")
+                    xlim = ylim = None
+                    if a.checkbox("指定 X 轴范围", key=f"{key}_xlim_on"):
+                        xlim = (a.number_input("X 最小值", value=0.0, key=f"{key}_xmin"), a.number_input("X 最大值", value=1.0, key=f"{key}_xmax"))
+                    if b.checkbox("指定 Y 轴范围", key=f"{key}_ylim_on"):
+                        ylim = (b.number_input("Y 最小值", value=0.0, key=f"{key}_ymin"), b.number_input("Y 最大值", value=1.0, key=f"{key}_ymax"))
+                    grid = a.checkbox("网格", value=False, key=f"{key}_grid")
+                    legend = b.checkbox("图例", value=figure.layout.showlegend is not False, key=f"{key}_legend")
+                distribution_kind = distribution_colors = significance_mode = None
+                if metadata.get("scmm_plot") == "distribution":
+                    original_kind = next((trace.type for trace in figure.data if trace.type in {"violin", "box"}), "violin")
+                    distribution_kind = st.selectbox("重绘分布图类型", ["violin", "box"],
+                                                     index=int(original_kind == "box"),
+                                                     format_func=lambda kind: "小提琴图" if kind == "violin" else "箱线图",
+                                                     key=f"{key}_distribution_kind")
+                    distribution_colors, significance_mode = _distribution_controls(
+                        st, list(metadata["scmm_distribution_colors"]), f"{key}_export",
+                        colors=metadata["scmm_distribution_colors"], mode=metadata["scmm_significance_mode"])
+                params = dict(width=width, height=height_value, dpi=dpi, font_family=font_family,
+                              font_size=font_size, title=title, xlabel=xlabel, ylabel=ylabel, cmap=cmap,
+                              marker_size=marker_size, alpha=alpha, line_width=line_width, grid=grid,
+                              legend=legend, marker=marker, jitter=jitter, violin_width=violin_width,
+                              bins=bins, label_size=label_size, title_size=title_size, legend_size=legend_size,
+                              legend_location=legend_location, xscale=xscale, yscale=yscale, xlim=xlim, ylim=ylim,
+                              annotation_size=annotation_size, active_color=active_color,
+                              distribution_kind=distribution_kind, distribution_colors=distribution_colors,
+                              significance_mode=significance_mode)
+            else:
                 a, b = st.columns(2)
-                marker_size = a.number_input("点面积（pt²）", 0.1, 1000.0, 20.0, key=f"{key}_markersize")
-                line_width = b.number_input("线宽（pt）", 0.1, 20.0, 1.5, .1, key=f"{key}_linewidth")
-                marker = a.selectbox("点形状", ["o", ".", "s", "^", "D", "x", "+"], key=f"{key}_marker")
-                alpha_default = .75 if isinstance(figure.layout.meta, dict) and figure.layout.meta.get("scmm_plot") == "volcano" else .8
-                alpha = b.number_input("透明度", .05, 1.0, alpha_default, .05, key=f"{key}_alpha")
-                active_color = None
-                if key == "cell_gate" and figure.layout.meta.get("scmm_color_label") == "status":
-                    active_color = a.color_picker("active 细胞颜色", value="#2563eb", key=f"{key}_active_color")
-                cmap_options = ["viridis", "plasma", "inferno", "magma", "cividis", "turbo", "RdBu", "RdBu_r", "Spectral", "coolwarm"]
-                original_cmap = (figure.layout.meta or {}).get("scmm_cmap", "viridis") if isinstance(figure.layout.meta, dict) else "viridis"
-                cmap_index = next((i for i, name in enumerate(cmap_options) if name.lower() == str(original_cmap).lower()), 0)
-                cmap = a.selectbox("cmap", cmap_options, index=cmap_index, key=f"{key}_cmap")
-                jitter = b.number_input("散点水平抖动", 0.0, .5, .08, .01, key=f"{key}_jitter")
-                violin_width = a.number_input("小提琴/箱体宽度", .1, 1.5, .75, .05, key=f"{key}_violin_width")
-                bins = b.number_input("直方图箱数", 5, 500, 40, key=f"{key}_bins")
-                label_size = a.number_input("轴标题与标注字号", 6, 40, 10, key=f"{key}_label_size")
-                annotation_size = None
-                if isinstance(figure.layout.meta, dict) and figure.layout.meta.get("scmm_plot") == "volcano":
-                    annotation_size = b.number_input("火山图标注字号（pt）", 6., 48.,
-                                                    float(figure.layout.meta.get("scmm_volcano_annotation_size", 10.)),
-                                                    key=f"{key}_annotation_size")
-                if isinstance(figure.layout.meta, dict) and figure.layout.meta.get("scmm_plot") == "correlation_distribution":
-                    annotation_size = b.number_input("相关图标注字号（pt）", 6., 48.,
-                                                    float(figure.layout.meta.get("scmm_annotation_size", 10.)),
-                                                    key=f"{key}_annotation_size")
-                title_size = b.number_input("标题字号", 6, 48, 12, key=f"{key}_title_size")
-                legend_size = a.number_input("图例字号", 6, 40, 9, key=f"{key}_legend_size")
-                legend_location = b.selectbox("图例位置", ["best", "upper right", "upper left", "lower right", "lower left"], key=f"{key}_legend_location")
-                xscale = a.selectbox("X 轴尺度", ["linear", "log", "symlog"], key=f"{key}_xscale")
-                yscale = b.selectbox("Y 轴尺度", ["linear", "log", "symlog"], key=f"{key}_yscale")
-                xlim = ylim = None
-                if a.checkbox("指定 X 轴范围", key=f"{key}_xlim_on"):
-                    xlim = (a.number_input("X 最小值", value=0.0, key=f"{key}_xmin"), a.number_input("X 最大值", value=1.0, key=f"{key}_xmax"))
-                if b.checkbox("指定 Y 轴范围", key=f"{key}_ylim_on"):
-                    ylim = (b.number_input("Y 最小值", value=0.0, key=f"{key}_ymin"), b.number_input("Y 最大值", value=1.0, key=f"{key}_ymax"))
-                grid = a.checkbox("网格", value=False, key=f"{key}_grid")
-                legend = b.checkbox("图例", value=True, key=f"{key}_legend")
-            distribution_kind = distribution_colors = significance_mode = None
-            metadata = figure.layout.meta if isinstance(figure.layout.meta, dict) else {}
-            if metadata.get("scmm_plot") == "distribution":
-                original_kind = next((trace.type for trace in figure.data if trace.type in {"violin", "box"}), "violin")
-                distribution_kind = st.selectbox("重绘分布图类型", ["violin", "box"],
-                                                 index=int(original_kind == "box"),
-                                                 format_func=lambda kind: "小提琴图" if kind == "violin" else "箱线图",
-                                                 key=f"{key}_distribution_kind")
-                distribution_colors, significance_mode = _distribution_controls(
-                    st, list(metadata["scmm_distribution_colors"]), f"{key}_export",
-                    colors=metadata["scmm_distribution_colors"], mode=metadata["scmm_significance_mode"])
-            params = dict(width=width, height=height_value, dpi=dpi, font_family=font_family,
-                          font_size=font_size, title=title, xlabel=xlabel, ylabel=ylabel, cmap=cmap,
-                          marker_size=marker_size, alpha=alpha, line_width=line_width, grid=grid,
-                          legend=legend, marker=marker, jitter=jitter, violin_width=violin_width,
-                          bins=bins, label_size=label_size, title_size=title_size, legend_size=legend_size,
-                          legend_location=legend_location, xscale=xscale, yscale=yscale, xlim=xlim, ylim=ylim,
-                          annotation_size=annotation_size, active_color=active_color,
-                          distribution_kind=distribution_kind, distribution_colors=distribution_colors,
-                          significance_mode=significance_mode)
-            signature = repr(params) + file_format + figure.to_json()
+                palette = ["viridis", "plasma", "magma", "RdBu_r", "Spectral_r", "coolwarm", "tab20"]
+                if metadata.get("scmm_density_style") == "Contour":
+                    from scMM.plot.density import CONTOUR_PALETTES
+
+                    palette = CONTOUR_PALETTES
+                original = metadata.get("scmm_cmap", "viridis")
+                cmap = a.selectbox("cmap", palette, index=palette.index(original) if original in palette else 0,
+                                   key=f"{key}_cmap")
+                params = dict(width=width, height=height_value, dpi=dpi, font_family=font_family,
+                              font_size=font_size, title=title, xlabel=xlabel, ylabel=ylabel, cmap=cmap,
+                              xlim=None, ylim=None, marker_size=20, alpha=.8)
+                if metadata.get("scmm_trend_colors"):
+                    line, point = metadata["scmm_trend_colors"]
+                    params["line_width"] = b.number_input("线宽（pt）", .1, 20., 1.5, .1, key=f"{key}_linewidth")
+                    params["line_color"] = a.color_picker("趋势线颜色", line, key=f"{key}_export_line")
+                    params["point_color"] = point
+                    if metadata.get("scmm_overlay_points") or metadata.get("scmm_trend_style") == "Scatter":
+                        params["point_color"] = b.color_picker("散点颜色", point, key=f"{key}_export_points")
+                    elif key == "trend_cluster_panels":
+                        params["point_color"] = b.color_picker("成员曲线颜色", point, key=f"{key}_export_points")
+                if key == "numeric_association":
+                    params["line_width"] = b.number_input("线宽（pt）", .1, 20., 1.5, .1, key=f"{key}_linewidth")
+                if (metadata.get("scmm_overlay_points") or metadata.get("scmm_trend_style") == "Scatter"
+                        or key in {"shap_dependence", "shap_beeswarm"}):
+                    params["marker_size"] = a.number_input("点面积（pt²）", .1, 1000., 20., key=f"{key}_markersize")
+                if key in {"shap_dependence", "shap_beeswarm"}:
+                    params["alpha"] = b.number_input("透明度", .05, 1., .8, .05, key=f"{key}_alpha")
+            export_figure = figure
+            if is_heatmap:
+                try:
+                    export_figure = _heatmap_color_controls(st, figure, f"{key}_export_color")
+                except ValueError as exc:
+                    st.error(str(exc))
+                    return
+            signature = repr(params) + file_format + export_figure.to_json()
             cache_key = f"{key}_matplotlib_preview"
             if st.button("预览", key=f"{key}_preview", type="primary"):
                 try:
-                    png = _matplotlib_plotly_bytes(figure, file_format="png", **params)
-                    payload = png if file_format == "png" else _matplotlib_plotly_bytes(figure, file_format="svg", **params)
+                    png = _matplotlib_plotly_bytes(export_figure, redraw=redraw, file_format="png", **params)
+                    payload = png if file_format == "png" else _matplotlib_plotly_bytes(
+                        export_figure, redraw=redraw, file_format="svg", **params)
                     st.session_state[cache_key] = dict(signature=signature, png=png, payload=payload)
                 except Exception as exc:
                     st.error(f"重绘失败：{exc}")
@@ -685,6 +771,7 @@ def _plotly_with_export(st, figure, key, *, container=None, height=None, render=
                 st.info("点击左侧“预览”查看当前参数的绘图结果。")
 
     export_dialog()
+    return figure
 
 
 def _plot_embedding(
@@ -698,16 +785,23 @@ def _plot_embedding(
     categorical_palette,
     color_scale="linear",
     linthresh=1.0,
+    *,
+    chart_key=None,
+    dimensions=None,
+    axis_labels=None,
 ):
     import plotly.express as px
     from scMM.plot.diagnostics import color_coordinates
 
     values = np.asarray(data.obsm[key])
-    if values.shape[1] < 2:
-        st.warning("该嵌入只有一个维度，无法绘制二维图。")
+    if values.shape[1] == 0:
+        st.info("此结果没有可绘制的成分。")
         return
+    dimensions = list(range(min(2, values.shape[1]))) if dimensions is None else dimensions
+    one_dimension = len(dimensions) == 1
+    y = np.random.default_rng(42).uniform(-.12, .12, len(values)) if one_dimension else values[:, dimensions[1]]
     frame = pd.DataFrame(
-        {"dimension 1": values[:, 0], "dimension 2": values[:, 1]},
+        {"dimension 1": values[:, dimensions[0]], "dimension 2": y},
         index=data.obs_names,
     )
     color = None
@@ -717,6 +811,8 @@ def _plot_embedding(
     elif color_mode == "feature":
         color = f"intensity: {feature}"
         frame[color] = _dense(data[:, feature].X).ravel()
+    if data.uns.get("analysis_source_files") is not None:
+        frame = frame.loc[data.cell_keep_mask()]
     continuous = color is not None and pd.api.types.is_numeric_dtype(frame[color])
     valid = np.ones(len(frame), dtype=bool)
     plot_color = color
@@ -756,10 +852,51 @@ def _plot_embedding(
                 trace.showlegend = True
                 figure.add_trace(trace)
             st.caption("log10 上色仅对正值有效；非正值和缺失值以灰色显示。" if color_scale == "log10" else "缺失值以灰色显示。")
+    method = key.removeprefix("X_").lower()
+    if method == "palantir_diffusion":
+        export_title = "Palantir diffusion embedding"
+    elif method in {"pca", "umap", "tsne", "isomap", "diffmap"}:
+        export_title = f"{method.upper()} embedding"
+    else:
+        export_title = "2D embedding"
     figure.update_layout(meta={"scmm_color_scale": color_scale if continuous else "linear", "scmm_linthresh": linthresh,
-                               "scmm_color_label": color, "scmm_cmap": cmap})
+                               "scmm_color_label": color, "scmm_cmap": cmap, "scmm_export_title": export_title})
+    if axis_labels is not None:
+        figure.update_xaxes(title_text=axis_labels[0])
+        if not one_dimension:
+            figure.update_yaxes(title_text=axis_labels[1])
+    if one_dimension:
+        figure.update_yaxes(title_text="", showticklabels=False, showgrid=False, zeroline=False)
     figure.update_layout(height=650, margin=dict(l=10, r=10, t=30, b=10))
-    _plotly_with_export(st, figure, f"embedding_{_safe_filter_suffix(key, 'embedding')}")
+    _plotly_with_export(st, figure, chart_key or f"embedding_{_safe_filter_suffix(key, 'embedding')}")
+
+
+def _mass_axis_downloads(st, name, payload, *, key):
+    from scMM.file.mass_axis import mass_axis_csv
+
+    stem = re.sub(r"[^\w.-]+", "_", str(name)).strip(" .") or "MS1"
+    left, right = st.columns(2)
+    left.download_button(
+        "下载叠加谱（CSV）",
+        data=lambda: mass_axis_csv(payload["mz"], payload["intensity"]),
+        file_name=f"{stem}_summed_spectrum.csv", mime="text/csv",
+        key=f"{key}_summed_spectrum_csv", on_click="ignore",
+    )
+    candidates = payload.get("candidate_mz", ())
+    retained = payload.get("retained_feature_mz", ())
+    choices = {}
+    if len(candidates):
+        choices["提峰候选 m/z"] = candidates
+    if len(retained):
+        choices["最终保留 m/z"] = retained
+    if choices:
+        selected = right.selectbox("m/z 清单内容", list(choices), key=f"{key}_mz_download_kind")
+        suffix = "candidate" if selected == "提峰候选 m/z" else "retained"
+        right.download_button(
+            "下载 m/z 清单（CSV）", data=lambda: mass_axis_csv(choices[selected]),
+            file_name=f"{stem}_{suffix}_mz.csv", mime="text/csv",
+            key=f"{key}_mz_axis_csv", on_click="ignore",
+        )
 
 
 def page_data():
@@ -769,13 +906,20 @@ def page_data():
 
     from scMM.file.data import CyESIData
     from scMM.workflows import ProcessingConfig, parse_reference_mz, run_processing
+    from scMM.eic_ui import lockmass_controls
 
     st.header("数据导入与 CyESI 峰提取")
     st.caption("选择数据文件或文件夹开始分析，也可打开已有结果。")
     _pipeline_status(st)
     terminal = _terminal(st)
     if st.session_state.data is not None:
-        _file_label_tool(st, st.session_state.data)
+        data = st.session_state.data
+        _file_label_tool(st, data)
+        spectra = data.uns.get("summed_spectra", {})
+        if spectra:
+            with st.expander("下载提峰结果", expanded=True):
+                name = st.selectbox("叠加谱来源", list(spectra), key="data_spectrum_download_source")
+                _mass_axis_downloads(st, name, spectra[name], key="data")
 
     modes = {
         "加载已有 H5AD": "h5ad",
@@ -850,6 +994,12 @@ def page_data():
     st.caption("细胞提取使用 MS1 数据，原始帧序号会自动保留。")
 
     st.subheader("质量轴与峰参数")
+    axis_mode = st.selectbox("质量轴来源", ["原始帧叠加", "上传叠加质谱图", "上传 m/z 清单"], key="mass_axis_mode")
+    axis_upload = None
+    if axis_mode != "原始帧叠加":
+        axis_upload = st.file_uploader("上传质量轴文件", type=["csv", "tsv", "txt"], key="mass_axis_upload")
+        st.caption("叠加谱使用 m/z 和强度两列，m/z 清单使用一列。多个原始文件共用上传的质量轴。")
+    axis_content = axis_upload.getvalue() if axis_upload is not None else None
     selected_inputs = [p.strip().strip('"') for p in input_path.splitlines() if p.strip()]
     _acquisition_defaults(st, selected_inputs, "processing", {
         "mz_min": "data.mz_min", "mz_max": "data.mz_max", "resolution": "data.resolution"})
@@ -858,7 +1008,7 @@ def page_data():
     _, help_text = _parameter("data.mz_max", 1000.0); processing_mz_max = b.number_input("处理 m/z 上限", 0.000001, 100000.0, key="processing_mz_max", help=help_text)
     a, b, c = st.columns(3)
     value, help_text = _parameter("data.ppm", 10.0); ppm = a.number_input("特征匹配 ppm", 0.01, 1000.0, float(value), help=help_text)
-    value, help_text = _parameter("data.merge_ppm", 10.0); merge_ppm = b.number_input("文件间合并 ppm", 0.01, 1000.0, float(value), disabled=mode != "independent", help=help_text)
+    value, help_text = _parameter("data.merge_ppm", 10.0); merge_ppm = b.number_input("文件间合并 ppm", 0.01, 1000.0, float(value), disabled=mode != "independent" or axis_content is not None, help=help_text)
     _, help_text = _parameter("data.resolution", 35000.0); resolution = c.number_input("分辨率 @ m/z 200", 100.0, 2_000_000.0, key="processing_resolution", help=help_text)
     value, help_text = _parameter("data.resample_points", 5.0); points = a.number_input("每 FWHM 重采样点", 1.0, 50.0, float(value), help=help_text)
     value, help_text = _parameter("data.spectrum_snr", 10.0); spectrum_snr = b.number_input("总谱峰 SNR", 0.0, 1000.0, float(value), help=help_text)
@@ -866,6 +1016,7 @@ def page_data():
     value, help_text = _parameter("data.peak_distance", 3); distance = a.number_input("峰最小点距", 1, 1000, int(value), help=help_text)
     value, help_text = _parameter("data.block_size", 256); block = b.number_input("Feature block size", 1, 100000, int(value), help=help_text)
     value, help_text = _parameter("data.create_qc", True); create_qc = c.checkbox("生成 QC PDF", value=bool(value), help=help_text)
+    lockmass = lockmass_controls(st, "data_lockmass")
 
     st.subheader("细胞与特征判定")
     a, b, c = st.columns(3)
@@ -878,6 +1029,12 @@ def page_data():
     def process(progress):
         if not input_path:
             raise ValueError("请选择输入文件或目录")
+        mass_axis = None
+        if axis_mode != "原始帧叠加":
+            from scMM.file.mass_axis import read_mass_axis
+            if axis_content is None:
+                raise ValueError("请上传质量轴文件。")
+            mass_axis = read_mass_axis(axis_content, spectrum=axis_mode == "上传叠加质谱图")
         config = ProcessingConfig(
             input_path=selected_inputs if batch else input_path,
             output_path=output_path,
@@ -904,6 +1061,8 @@ def page_data():
             create_qc=create_qc,
             msconvert_path=msconvert,
             file_ranges=file_ranges,
+            mass_axis=mass_axis,
+            lockmass=lockmass,
         )
         return run_processing(config, progress_callback=progress)
 
@@ -914,6 +1073,8 @@ def page_data():
             st.session_state.data = result[0]
             st.rerun()
 
+    from scMM import plugin_ui
+    plugin_ui.sections(st, "data", "extraction")
 
 def _preview_source(st):
     if st.button("📄 选择用于预览的质谱文件"):
@@ -932,13 +1093,13 @@ def _preview_source(st):
 
 
 def page_preview():
-    import plotly.express as px
     import plotly.graph_objects as go
     import streamlit as streamlit
     from scMM.i18n import localize
     st = localize(streamlit)
 
     from scMM.analysis import cell_detection_preview, chromatogram_preview, spectrum_preview
+    from scMM.eic_ui import chromatogram_figure, processed_eic_panel, lockmass_report, lockmass_controls
     from scMM.workflows import parse_reference_mz
 
     st.header("原始信号交互预览")
@@ -952,10 +1113,13 @@ def page_preview():
     msconvert = ""
     value, help_text = _parameter("preview.ppm", 10.0); ppm = c2.number_input("EIC ppm", 0.01, 1000.0, float(value), help=help_text)
 
-    tic_tab, spectrum_tab, cell_tab, processed_tab = st.tabs(
-        ["TIC / EIC", "MS1 质谱", "细胞提取预览", "处理后叠加谱 / 特征"]
+    from scMM import plugin_ui
+    tic_tab, spectrum_tab, cell_tab, processed_tab, lockmass_tab = plugin_ui.tabs(
+        st, "preview", ["TIC / EIC", "MS1 质谱", "细胞提取预览", "处理后叠加谱 / 特征", "Lockmass 质控"],
+        key="preview_view", on_change="rerun",
     )
     with tic_tab:
+        processed_eic_panel(st, st.session_state.data, chromatogram=True)
         preview_ref_default, preview_ref_help = _parameter("preview.eic_mz", st.session_state.get("extraction_reference", "734.5929"))
         references = st.text_input(
             "EIC m/z（逗号分隔）",
@@ -975,15 +1139,14 @@ def page_preview():
                     msconvert_path=msconvert or None,
                     progress_callback=progress,
                 ),
-                on_success=lambda result: st.session_state.update(preview_chrom=result[0]),
+                on_success=lambda result: st.session_state.update(preview_chrom=(path, result[0])),
             )
             if result is not None:
-                st.session_state.preview_chrom = result[0]
                 st.rerun()
-        frame = st.session_state.preview_chrom
-        if frame is not None and not frame.empty:
-            frame = frame.copy()
-            frame["cell_frame"] = False
+        saved = st.session_state.preview_chrom
+        if isinstance(saved, tuple) and saved[0] == path and not saved[1].empty:
+            frame = saved[1]
+            marked = np.zeros(len(frame), dtype=bool)
             data = st.session_state.data
             if data is not None and {"source_file", "frame_id"} <= set(data.obs.columns):
                 source_name = Path(path).name
@@ -997,9 +1160,9 @@ def page_preview():
                 cell_frames = set(
                     data.obs.loc[source_mask, "frame_id"].dropna().astype(int)
                 )
-                frame["cell_frame"] = frame["frame_id"].isin(cell_frames)
+                marked = frame["frame_id"].isin(cell_frames).to_numpy()
                 st.caption(
-                    f"已从当前结果标记 {int(frame['cell_frame'].sum())} 个细胞帧"
+                    f"已从当前结果标记 {int(marked.sum())} 个细胞帧"
                     f"（源文件：{source_name}）。"
                 )
             x_index, x_help = _choice("preview.x_axis", ["rt", "scan"])
@@ -1007,39 +1170,19 @@ def page_preview():
             trace_default, trace_help = _parameter("preview.traces", [])
             trace_options = [
                 column for column in frame
-                if column not in {"rt", "scan", "frame_id", "cell_frame"}
+                if column not in {"rt", "scan", "frame_id"}
             ]
             trace_default = [item for item in trace_default if item in trace_options] or trace_options
             traces = st.multiselect(
                 "显示曲线", trace_options, default=trace_default, help=trace_help
             )
-            long = frame.melt(
-                id_vars=["frame_id", "scan", "rt", "cell_frame"],
-                value_vars=traces,
-                var_name="trace",
-                value_name="intensity",
-            )
-            figure = px.line(
-                long,
-                x=x_axis,
-                y="intensity",
-                color="trace",
-                render_mode="webgl",
-                hover_data=["frame_id"],
-            )
-            marked = long[long["cell_frame"]]
-            if not marked.empty:
-                figure.add_scatter(
-                    x=marked[x_axis],
-                    y=marked["intensity"],
-                    mode="markers",
-                    marker=dict(size=8, symbol="x", color="black"),
-                    text=marked["frame_id"],
-                    hovertemplate="cell frame=%{text}<br>intensity=%{y:.6g}<extra></extra>",
-                    name="cell frames",
-                )
-            figure.update_layout(height=600)
-            _plotly_with_export(st, figure, "preview_chromatogram")
+            x_label = "采集时间（s）" if x_axis == "rt" else "MS1 扫描序号"
+            for trace in traces:
+                title = "TIC" if trace == "tic" else f"EIC · m/z {trace.removeprefix('eic_')}"
+                figure = chromatogram_figure(frame[x_axis], frame[trace], frame.frame_id, marked,
+                                             title=title, x_label=x_label)
+                _plotly_with_export(st, figure, f"preview_chromatogram_{trace}")
+        plugin_ui.sections(st, "preview", "chromatogram")
     with spectrum_tab:
         value, help_text = _parameter("preview.scan", 0); scan = st.number_input("MS1 scan 序号", 0, 10_000_000, int(value), help=help_text)
         a, b = st.columns(2)
@@ -1086,7 +1229,9 @@ def page_preview():
             )
             figure.update_layout(title=f"MS1 scan {scan}/{count - 1}, RT={rt:g}", xaxis_title="m/z", yaxis_title="Intensity", height=600)
             _plotly_with_export(st, figure, "preview_ms1_spectrum")
+        plugin_ui.sections(st, "preview", "spectrum")
     with cell_tab:
+        processed_eic_panel(st, st.session_state.data)
         value, help_text = _parameter("preview.cell_reference", st.session_state.get("extraction_reference", "734.5929")); references = st.text_input("Reference m/z", value=str(value), key="cell_preview_refs", help=help_text)
         a, b, c = st.columns(3)
         index, help_text = _choice("preview.reference_mode", ["union", "intersection"]); ref_mode = a.selectbox("Reference 组合", ["union", "intersection"], index=index, key="cell_preview_mode", help=help_text)
@@ -1098,6 +1243,7 @@ def page_preview():
         d, e = st.columns(2)
         _, help_text = _parameter("preview.processing_mz_min", 100.0); cell_mz_min = d.number_input("预览处理 m/z 下限", 0.000001, 100000.0, key="cell_preview_mz_min", help=help_text)
         _, help_text = _parameter("preview.processing_mz_max", 1000.0); cell_mz_max = e.number_input("预览处理 m/z 上限", 0.000001, 100000.0, key="cell_preview_mz_max", help=help_text)
+        preview_lockmass = lockmass_controls(st, "preview_lockmass")
         if st.button("运行细胞提取预览", type="primary"):
             result = _execute(
                 st,
@@ -1116,6 +1262,7 @@ def page_preview():
                     feature_snr_threshold=feature_snr,
                     baseline_window=baseline,
                     noise_window=noise,
+                    lockmass=preview_lockmass,
                 ),
                 on_success=lambda result: st.session_state.update(preview_cells=result[0]),
             )
@@ -1125,12 +1272,11 @@ def page_preview():
         frame = st.session_state.preview_cells
         if frame is not None:
             signals = [column for column in frame if column.startswith("m/z ")]
-            long = frame.reset_index().melt(id_vars=["x", "cell_window", "cell_apex"], value_vars=signals, var_name="reference", value_name="intensity")
-            figure = px.line(long, x="x", y="intensity", color="reference", render_mode="webgl")
-            apex = long[long["cell_apex"]]
-            figure.add_scatter(x=apex["x"], y=apex["intensity"], mode="markers", marker=dict(size=9, symbol="x", color="black"), name="cell apex")
-            figure.update_layout(height=620, xaxis_title="RT / frame")
-            _plotly_with_export(st, figure, "preview_cell_extraction")
+            for signal in signals:
+                figure = chromatogram_figure(frame.x, frame[signal], frame.index, frame.cell_apex,
+                                             title=f"EIC · {signal}", x_label="RT / frame")
+                _plotly_with_export(st, figure, f"preview_cell_extraction_{signal}")
+        plugin_ui.sections(st, "preview", "cells")
     with processed_tab:
         data = st.session_state.data
         spectra = {} if data is None else data.uns.get("summed_spectra", {})
@@ -1146,6 +1292,7 @@ def page_preview():
                 help=help_text,
             )
             payload = spectra[selected_name]
+            _mass_axis_downloads(st, selected_name, payload, key="preview")
             summed_mz = np.asarray(payload["mz"], dtype=float)
             summed_intensity = np.asarray(payload["intensity"], dtype=float)
             value, help_text = _bounded_default(
@@ -1179,7 +1326,7 @@ def page_preview():
             if show_candidates:
                 marker_sets.append(("candidate peaks", payload.get("candidate_mz", []), "#f2a900", "circle-open"))
             if show_retained:
-                marker_sets.append(("retained features", payload.get("retained_feature_mz", data.var["mz"]), "#d62728", "x"))
+                marker_sets.append(("retained features", payload.get("retained_feature_mz", data.var.get("mz", ())), "#d62728", "x"))
             from scMM.plot.diagnostics import spectrum_curve
             all_marker_mz = np.concatenate([np.asarray(values, dtype=float) for _, values, _, _ in marker_sets]) if marker_sets else np.array([])
             plot_mz, plot_intensity = spectrum_curve(summed_mz, summed_intensity, max_points, all_marker_mz)
@@ -1208,6 +1355,13 @@ def page_preview():
             feature_table = data.var.copy()
             feature_table.insert(0, "feature_id", data.var_names.astype(str))
             st.dataframe(feature_table, use_container_width=True, height=420, hide_index=True)
+
+        plugin_ui.sections(st, "preview", "processed")
+
+    if lockmass_tab.open:
+        with lockmass_tab:
+            lockmass_report(st, st.session_state.data)
+            plugin_ui.sections(st, "preview", "lockmass")
 
 
 def _gate_coordinates(data):
@@ -1350,6 +1504,7 @@ def page_preprocess():
     st = localize(streamlit)
 
     from scMM.analysis import quality_metrics
+    from scMM import plugin_ui
 
     st.header("归一化、插补与质量控制")
     _pipeline_status(st)
@@ -1373,6 +1528,7 @@ def page_preprocess():
         params = {"total": {"scale": scale}, "zscore": {"axis": axis}, "minmax": {"axis": axis}, "log": {"pseudo": pseudo}, "pqn": {"reference": pqn_reference}}.get(method, {})
         result = _execute(st, terminal, "归一化与标准化", lambda progress: (progress(0.15, "Preparing selected layer"), data.normalize(method, layer_key=layer_name, **params), progress(0.9, "Saving output layer"))[1], "preprocess")
         if result is not None: st.rerun()
+    plugin_ui.sections(st, "preprocess", "normalize")
     st.subheader("缺失值插补")
     options = ["knn", "mean", "median", "most_frequent", "constant"]
     index, help_text = _choice("preprocess.impute_method", options); method = st.selectbox("插补方法", options, index=index, help=help_text)
@@ -1384,6 +1540,10 @@ def page_preprocess():
         kwargs = {"n_neighbors": neighbors} if method == "knn" else ({"fill_value": fill} if method == "constant" else {})
         result = _execute(st, terminal, "缺失值插补", lambda progress: (progress(0.1, "Fitting imputer"), data.impute(method, layer_key=impute_layer, **kwargs), progress(0.9, "Saving imputed layer"))[1], "preprocess")
         if result is not None: st.rerun()
+    plugin_ui.sections(st, "preprocess", "impute")
+    from scMM.batch_ui import render_batch
+    render_batch(st, data, terminal, plugin_ui.registry(st).algorithms("batch"))
+    plugin_ui.sections(st, "preprocess", "batch")
     data.ensure_cell_quality_metrics()
     st.subheader("细胞异常点与可逆圈门")
     value, help_text = _parameter("preprocess.outlier_contamination", 0.05); contamination = st.number_input("Isolation Forest contamination", 0.001, 0.5, float(value), help=help_text)
@@ -1528,6 +1688,7 @@ def page_preprocess():
 
     _cell_filter_controls(st, data)
 
+    plugin_ui.sections(st, "preprocess", "cell_filters")
     st.subheader("特征检出率筛选")
     a, b, c = st.columns(3)
     scope_options = ["全部细胞", "指定文件"]
@@ -1548,8 +1709,12 @@ def page_preprocess():
             st.rerun()
     _feature_filter_controls(st, data)
 
+    plugin_ui.sections(st, "preprocess", "feature_filters")
     st.subheader("交互式 QC")
     metrics = quality_metrics(data)["cell"]
+    selected_files = data.uns.get("analysis_source_files")
+    if selected_files is not None:
+        metrics = metrics.loc[metrics["source_file"].astype("string").isin(selected_files)]
     metric_options = [column for column in metrics if pd.api.types.is_numeric_dtype(metrics[column])]
     configured, help_text = _parameter("preprocess.qc_metric", "")
     metric = st.selectbox("指标", metric_options, index=metric_options.index(configured) if configured in metric_options else 0, help=help_text)
@@ -1563,6 +1728,7 @@ def page_preprocess():
     from scMM.group_sets_ui import render_group_sets
     render_group_sets(st, data, key="qc_sets", annotation=data.uns.get("annotation"))
 
+    plugin_ui.sections(st, "preprocess", "quality")
 
 def page_discovery():
     import streamlit as streamlit
@@ -1576,11 +1742,20 @@ def page_discovery():
     if data is None:
         st.warning("请先加载数据。")
         return
-    reduction_tab, cluster_tab, trajectory_tab, plot_tab = st.tabs(["降维", "聚类", "轨迹", "嵌入图"])
+    from scMM import plugin_ui
+    from scMM.clustering_ui import render_cluster_evaluation
+
+    plugins = plugin_ui.registry(st)
+    reductions = plugins.algorithms("reduction")
+    clusters = plugins.algorithms("clustering")
+    reduction_tab, cluster_tab, trajectory_tab, plot_tab, evaluation_tab = plugin_ui.tabs(
+        st, "discovery", ["降维", "聚类", "轨迹", "嵌入图", "聚类评估"])
     with reduction_tab:
-        method_options = ["pca", "umap", "tsne", "isomap", "lle"]
+        method_options = ["pca", "umap", "tsne", "isomap", "lle", *reductions]
         index, help_text = _choice("discovery.reduction_method", method_options); method = st.selectbox("降维方法", method_options, index=index, help=help_text)
-        reps = ["当前 X（所选 layer）", *data.obsm.keys()]
+        reps = ["当前 X（所选 layer）"]
+        if method != "pca" or method in reductions:
+            reps.extend(data.obsm.keys())
         configured, help_text = _parameter("discovery.reduction_rep", "当前 X（所选 layer）")
         fallback_index = 0 if method == "pca" else (reps.index("X_pca") if "X_pca" in reps else 0)
         use_rep_label = st.selectbox("输入表示", reps, index=reps.index(configured) if configured in reps else fallback_index, help=help_text)
@@ -1609,7 +1784,12 @@ def page_discovery():
             upper = max(2, data.n_obs - 1); value, help_text = _bounded_default("discovery.neighbors", min(15, upper), 2, upper); params["n_neighbors"] = a.number_input("n_neighbors", 2, upper, int(value), key="lle_neighbors", help=help_text)
             options = ["standard", "modified", "hessian", "ltsa"]; index, help_text = _choice("discovery.lle_method", options); params["method"] = b.selectbox("LLE method", options, index=index, help=help_text)
             options = ["auto", "arpack", "dense"]; index, help_text = _choice("discovery.eigen_solver", options); params["eigen_solver"] = c.selectbox("eigen_solver", options, index=index, help=help_text)
-        configured, help_text = _parameter("discovery.store_key", ""); store_key = st.text_input("写入 obsm 的键", value=str(configured or f"X_{method}"), key=f"store_{method}", help=help_text)
+        extension = reductions.get(method)
+        if extension and extension.parameters:
+            params = extension.parameters(st, data, f"plugin_reduction_{method}")
+        configured, help_text = _parameter("discovery.store_key", ""); store_key = st.text_input("写入 obsm 的键", value=str(configured or f"X_{method}"), key=f"store_{method}", help=help_text) or f"X_{method}"
+        if store_key in data.obsm:
+            st.caption(f"重新运行将覆盖 obsm 中的 {store_key}。")
         if st.button("运行降维", type="primary"):
             result = _execute(
                 st,
@@ -1617,16 +1797,19 @@ def page_discovery():
                 f"{method.upper()} 降维",
                 lambda progress: (
                     progress(0.1, "Preparing representation"),
-                    _engine(data).reduce_dimension(method, use_rep=use_rep, n_components=components, scale=scale, random_state=seed, store_key=store_key, **params),
+                    _engine(data).reduce_dimension(method, use_rep=use_rep, n_components=components, scale=scale, random_state=seed, store_key=store_key, algorithm=extension.run if extension else None, **params),
                     progress(0.92, "保存降维结果"),
                 )[1],
                 "embedding",
             )
             if result is not None: st.rerun()
+        plugin_ui.sections(st, "discovery", "reduction")
     with cluster_tab:
-        options = ["leiden", "louvain", "kmeans", "agglomerative", "dbscan"]; index, help_text = _choice("discovery.cluster_method", options); method = st.selectbox("聚类算法", options, index=index, help=help_text)
+        options = ["leiden", "louvain", "kmeans", "agglomerative", "dbscan", *clusters]; index, help_text = _choice("discovery.cluster_method", options); method = st.selectbox("聚类算法", options, index=index, help=help_text)
         rep_options = ["当前 X（所选 layer）", *data.obsm.keys()]; index, help_text = _choice("discovery.cluster_rep", rep_options); representation = st.selectbox("聚类输入", rep_options, index=index, key="cluster_rep", help=help_text)
-        configured, help_text = _parameter("discovery.cluster_key", ""); key_added = st.text_input("写入 obs 的标签列名", value=str(configured or f"{method}_cluster"), help=help_text)
+        configured, help_text = _parameter("discovery.cluster_key", ""); key_added = st.text_input("写入 obs 的标签列名", value=str(configured or f"{method}_cluster"), key=f"cluster_output_{method}", help=help_text)
+        if key_added in data.obs:
+            st.caption(f"重新运行将覆盖 obs 中的 {key_added}。")
         a, b, c = st.columns(3)
         value, help_text = _parameter("discovery.cluster_count", 4); cluster_count = a.number_input("聚类数", 2, 200, int(value), help=help_text)
         upper = max(2, data.n_obs - 1); value, help_text = _bounded_default("discovery.graph_neighbors", min(15, upper), 2, upper); graph_neighbors = b.number_input("图邻居数", 2, upper, int(value), help=help_text)
@@ -1634,13 +1817,19 @@ def page_discovery():
         value, help_text = _parameter("discovery.dbscan_eps", 0.5); eps = a.number_input("DBSCAN eps", 0.001, 100.0, float(value), help=help_text)
         value, help_text = _parameter("discovery.dbscan_min_samples", 5); min_samples = b.number_input("DBSCAN min_samples", 1, 1000, int(value), help=help_text)
         value, help_text = _parameter("discovery.cluster_seed", 42); seed = c.number_input("聚类随机种子", 0, 2_147_483_647, int(value), help=help_text)
+        cluster_extension = clusters.get(method)
+        extension_params = cluster_extension.parameters(st, data, f"plugin_clustering_{method}") if cluster_extension and cluster_extension.parameters else {}
         if st.button("运行聚类并写入 obs", type="primary"):
-            kwargs = ({"n_clusters": cluster_count} if method in {"kmeans", "agglomerative"} else ({"eps": eps, "min_samples": min_samples} if method == "dbscan" else {"n_neighbors": graph_neighbors, "resolution": resolution}))
+            kwargs = extension_params if cluster_extension else ({"n_clusters": cluster_count} if method in {"kmeans", "agglomerative"} else ({"eps": eps, "min_samples": min_samples} if method == "dbscan" else {"n_neighbors": graph_neighbors, "resolution": resolution}))
             use_rep = None if representation == "当前 X（所选 layer）" else representation
-            result = _execute(st, terminal, f"{method} 聚类", lambda progress: (progress(0.1, "Preparing graph / matrix"), _engine(data).cluster_cells(method, use_rep=use_rep, key_added=key_added, random_state=seed, **kwargs), progress(0.9, "保存细胞标签"))[1], "cluster")
+            result = _execute(st, terminal, f"{method} 聚类", lambda progress: (progress(0.1, "Preparing graph / matrix"), _engine(data).cluster_cells(method, use_rep=use_rep, key_added=key_added, random_state=seed, algorithm=cluster_extension.run if cluster_extension else None, **kwargs), progress(0.9, "保存细胞标签"))[1], "cluster")
             if result is not None:
                 terminal.write(f"已识别 {result.nunique()} 个聚类。")
+                st.session_state.pop("cluster_evaluation", None)
+                st.session_state.pop("cluster_scan", None)
+                st.session_state.cluster_qc_label = key_added
                 st.rerun()
+        plugin_ui.sections(st, "discovery", "clustering")
     with trajectory_tab:
         methods = {
             "Diffusion pseudotime (DPT)": "diffusion_pseudotime",
@@ -1652,6 +1841,10 @@ def page_discovery():
         method = methods[method_label]
         rep_options = ["当前 X（所选 layer）", *data.obsm.keys()]; index, help_text = _choice("discovery.trajectory_rep", rep_options); representation = st.selectbox("轨迹输入", rep_options, index=index, key="trajectory_rep", help=help_text)
         configured, help_text = _parameter("discovery.pseudotime_key", ""); key_added = st.text_input("写入 obs 的伪时间列", value=str(configured or f"{method}_value"), help=help_text)
+        if key_added in data.obs:
+            st.caption(f"重新运行将覆盖 obs 中的 {key_added}。")
+        if method == "diffusion_pseudotime" and "X_diffmap" in data.obsm:
+            st.caption("重新运行将覆盖 obsm 中的 X_diffmap。")
         a, b, c = st.columns(3)
         upper = max(2, data.n_obs - 1); value, help_text = _bounded_default("discovery.trajectory_neighbors", min(15, upper), 2, upper); neighbors = a.number_input("轨迹图邻居数", 2, upper, int(value), help=help_text)
         value, help_text = _parameter("discovery.diffusion_components", 10); components = b.number_input("Diffusion components", 1, 50, int(value), help=help_text)
@@ -1671,52 +1864,25 @@ def page_discovery():
                 terminal.write("伪时间已保存。")
                 if method == "diffusion_pseudotime": terminal.write("扩散成分已保存。")
                 st.rerun()
+        from scMM.trajectory_ui import render_trajectory_inference
+
+        if st.toggle("轨迹推断与分支", key="trajectory_inference_open"):
+            render_trajectory_inference(st, data, terminal)
+        plugin_ui.sections(st, "discovery", "trajectory")
     with plot_tab:
+        from scMM.embedding_ui import render_embedding
+
         embeddings = list(data.obsm.keys())
         if not embeddings:
             st.info("请先运行降维。")
         else:
             configured, help_text = _parameter("discovery.embedding", ""); embedding = st.selectbox("嵌入", embeddings, index=embeddings.index(configured) if configured in embeddings else 0, help=help_text)
-            options = ["none", "obs", "feature"]; index, help_text = _choice("discovery.color_mode", options); color_mode = st.radio("上色方式", options, index=index, horizontal=True, help=help_text)
-            a, b = st.columns(2)
-            cmap_options = ["Viridis", "Plasma", "Inferno", "Magma", "Cividis", "Turbo", "RdBu", "Spectral"]
-            index, help_text = _choice("discovery.cmap", cmap_options)
-            cmap = a.selectbox(
-                "连续变量 cmap",
-                cmap_options,
-                index=index,
-                help=help_text,
-            )
-            palette_options = ["Plotly", "D3", "G10", "Safe", "Dark24", "Alphabet"]
-            index, help_text = _choice("discovery.palette", palette_options)
-            categorical_palette = b.selectbox(
-                "分类变量配色",
-                palette_options,
-                index=index,
-                help=help_text,
-            )
-            color_key = None; feature = None
-            if color_mode == "obs":
-                options = data.obs.columns.astype(str).tolist(); configured, help_text = _parameter("discovery.color_obs", ""); color_key = st.selectbox("obs 项", options, index=options.index(configured) if configured in options else 0, help=help_text)
-            elif color_mode == "feature":
-                options = data.var_names.astype(str).tolist(); configured, help_text = _parameter("discovery.color_feature", ""); feature = st.selectbox("特征", options, index=options.index(configured) if configured in options else 0, help=help_text)
-            continuous = color_mode == "feature" or (color_mode == "obs" and pd.api.types.is_numeric_dtype(data.obs[color_key]))
-            index, scale_help = _choice("discovery.color_scale", ["linear", "log10", "symlog"])
-            color_scale = st.selectbox("伪色 colorbar 尺度", ["linear", "log10", "symlog"], index=index, disabled=not continuous,
-                                       format_func=lambda value: {"linear": "线性", "log10": "对数（log10）", "symlog": "对称对数（含负值）"}[value], help=scale_help)
-            linthresh = st.number_input("对称对数线性区阈值", min_value=1e-12, value=1.0, format="%.6g") if continuous and color_scale == "symlog" else 1.0
-            _plot_embedding(
-                st,
-                data,
-                embedding,
-                color_mode,
-                color_key,
-                feature,
-                cmap,
-                categorical_palette,
-                color_scale=color_scale,
-                linthresh=linthresh,
-            )
+            render_embedding(st, data, embedding)
+
+        plugin_ui.sections(st, "discovery", "embedding")
+    with evaluation_tab:
+        render_cluster_evaluation(st, data, clusters)
+        plugin_ui.sections(st, "discovery", "evaluation")
 
 
 def _bh_adjust(p_values):
@@ -1896,6 +2062,22 @@ def _file_label_tool(st, data):
     with st.expander("按质谱文件赋予实验标签", expanded=False):
         column = st.text_input("写入 obs 的列名", value="experimental_group", key="file_label_column")
         files = sorted(data.obs["source_file"].dropna().astype(str).unique())
+        selected = data.uns.get("analysis_source_files")
+        selected = files if selected is None else [name for name in selected if name in files]
+        if files:
+            chosen = st.multiselect("纳入后续分析的文件", files, default=selected, key=f"analysis_files_{id(data)}")
+            if st.button("应用文件选择", key="apply_analysis_files", disabled=not chosen):
+                if set(chosen) == set(files):
+                    data.uns.pop("analysis_source_files", None)
+                else:
+                    data.uns["analysis_source_files"] = list(chosen)
+                st.session_state.update(supervised=None, result_table=pd.DataFrame(),
+                                        differential_result=pd.DataFrame(), differential_context=None)
+                for key in ("correlation_distribution_result", "differential_heatmap_result",
+                            "correlation_heatmap_result", "file_qc_heatmap_result", "cluster_evaluation", "cluster_scan", "association_result"):
+                    st.session_state.pop(key, None)
+                st.rerun()
+            st.caption("选择全部文件并应用可恢复完整文件范围。其他细胞筛选规则叠加生效。")
         rows = []
         for source in files:
             values = data.obs.loc[data.obs["source_file"].astype(str).eq(source), column].dropna().astype(str).unique() if column in data.obs else []
@@ -2114,11 +2296,16 @@ def _targeted_analysis(st, data, group_key):
     )
 
 
-def _heatmap_ui(st, data, kind):
+def _heatmap_ui(st, data, kind, *, group_key=None):
     from scMM.analysis.heatmaps import expression_matrix, heatmap_figure
 
     titles = {"differential": "差异特征表达热图", "correlation": "特征相关性热图", "file_qc": "测量文件 pseudobulk 质控热图"}
-    with st.expander(titles[kind], expanded=False):
+    section = nullcontext()
+    if kind == "correlation":
+        st.subheader(titles[kind])
+    else:
+        section = st.expander("差异特征多组比较" if kind == "differential" else titles[kind], expanded=False)
+    with section:
         available = data.var_names[data.feature_keep_mask()].astype(str).tolist()
         defaults = available[:min(30, len(available))]
         if kind == "differential":
@@ -2130,6 +2317,13 @@ def _heatmap_ui(st, data, kind):
                 defaults = [name for name in st.session_state.get("target_features", []) if name in available]
             st.caption("默认选择当前差异分析中满足 FDR 阈值的特征；也可手动选择靶向特征。")
         features = st.multiselect("热图特征", available, default=defaults, key=f"{kind}_features")
+        if kind == "differential":
+            from scMM.group_comparison_ui import render_group_comparison
+
+            plot_kind = st.radio("多组比较图形", ["表达热图", "分组气泡图", "森林图矩阵"], horizontal=True, key="differential_compare_kind")
+            if plot_kind != "表达热图":
+                render_group_comparison(st, data, features, group_key, plot_kind)
+                return
         a, b, c = st.columns(3)
         sample_mode = a.selectbox("样本单位", ["单个细胞", "质谱文件 pseudobulk"], index=1 if kind == "file_qc" else 0,
                                   disabled=kind == "file_qc", key=f"{kind}_sample_mode")
@@ -2143,6 +2337,9 @@ def _heatmap_ui(st, data, kind):
         a, b = st.columns(2)
         obs_key = a.selectbox("样本/组别文字使用的 obs", ["cell/file ID", *data.obs.columns.astype(str)], key=f"{kind}_obs_label")
         var_key = b.selectbox("特征文字使用的 var", ["feature_id", *data.var.columns.astype(str)], key=f"{kind}_var_label")
+        annotation_keys = st.multiselect("样本分组色条使用的 obs（可多选）", data.obs.columns.astype(str).tolist(),
+                                         help="每个字段显示一条分组色条。关闭样本层次聚类时，按所选字段的先后顺序分组，组别按首次出现的顺序排列，同组内保留样本原始顺序。",
+                                         key=f"{kind}_annotation_keys") if kind == "differential" else []
         show_features = a.checkbox("显示特征文字", value=True, key=f"{kind}_show_features")
         show_samples = b.checkbox("显示样本/组别文字", value=kind == "file_qc", key=f"{kind}_show_samples")
         cluster_rows = a.checkbox("行层次聚类", value=True, key=f"{kind}_cluster_rows")
@@ -2165,8 +2362,10 @@ def _heatmap_ui(st, data, kind):
                 progress(.1, "准备热图矩阵")
                 if not features:
                     raise ValueError("请至少选择一个特征。")
-                matrix, sample_labels = expression_matrix(data, features, pseudobulk=sample_mode != "单个细胞" or kind == "file_qc",
-                                                          aggregate=aggregate, obs_key=None if obs_key == "cell/file ID" else obs_key)
+                metadata_keys = list(dict.fromkeys(([obs_key] if obs_key != "cell/file ID" else []) + annotation_keys))
+                matrix, sample_metadata = expression_matrix(data, features, pseudobulk=sample_mode != "单个细胞" or kind == "file_qc",
+                                                            aggregate=aggregate, obs_key=metadata_keys)
+                sample_labels = sample_metadata[obs_key].astype(str) if obs_key != "cell/file ID" else pd.Series(matrix.index, index=matrix.index)
                 if cell_limit and len(matrix) > cell_limit:
                     indices = np.sort(np.random.default_rng(42).choice(len(matrix), size=cell_limit, replace=False))
                     matrix = matrix.iloc[indices]
@@ -2198,8 +2397,9 @@ def _heatmap_ui(st, data, kind):
                                         show_rows=show_rows, show_columns=show_columns,
                                         cluster_rows=cluster_rows, cluster_columns=cluster_columns,
                                         method=method, metric="euclidean" if method == "ward" else metric,
-                                        cmap=cmap, annotate=annotate, value_range=value_range)
-                figure.update_layout(meta={"scmm_cmap": cmap})
+                                        cmap=cmap, annotate=annotate, value_range=value_range,
+                                        column_annotations=sample_metadata[annotation_keys] if annotation_keys else None)
+                figure.update_layout(meta={**(figure.layout.meta or {}), "scmm_cmap": cmap})
                 return figure, values
             _execute(st, _terminal(st), titles[kind], build_heatmap,
                      on_success=lambda result: st.session_state.update({f"{kind}_heatmap_result": result}))
@@ -2208,48 +2408,6 @@ def _heatmap_ui(st, data, kind):
             figure, values = result
             _plotly_with_export(st, figure, f"{kind}_heatmap")
             st.download_button("下载热图数值 CSV", values.to_csv().encode("utf-8-sig"), f"{kind}_heatmap.csv", key=f"{kind}_csv")
-
-
-def _network_plot(st, data):
-    import networkx as nx
-    import plotly.graph_objects as go
-
-    network = st.session_state.network
-    if network is None:
-        return
-    graph, _ = network
-    positions = nx.spring_layout(graph, seed=42, weight="weight")
-    ex, ey = [], []
-    for left, right in graph.edges:
-        ex.extend([positions[left][0], positions[right][0], None])
-        ey.extend([positions[left][1], positions[right][1], None])
-    nodes = list(graph.nodes)
-    a, b = st.columns(2)
-    color_options = ["节点度数", *data.var.columns.astype(str)]
-    index, help_text = _choice("analysis.network_var_color", color_options)
-    color_key = a.selectbox("网络节点颜色", color_options, index=index, help=help_text, key="network_var_color")
-    cmap_options = ["Viridis", "Turbo", "Plasma", "RdBu", "Spectral"]
-    index, help_text = _choice("analysis.network_cmap", cmap_options)
-    cmap = b.selectbox("网络 cmap", cmap_options, index=index, help=help_text, key="network_cmap")
-    values = pd.Series([graph.degree(node) for node in nodes], index=nodes) if color_key == "节点度数" else data.var.reindex(nodes)[color_key]
-    figure = go.Figure([
-        go.Scatter(x=ex, y=ey, mode="lines", line=dict(width=.7, color="#999"), hoverinfo="skip"),
-    ])
-    if pd.api.types.is_numeric_dtype(values):
-        figure.add_scatter(x=[positions[node][0] for node in nodes], y=[positions[node][1] for node in nodes],
-                           mode="markers", text=nodes, name=color_key,
-                           marker=dict(size=8, color=values.to_numpy(dtype=float), colorscale=cmap, showscale=True, colorbar=dict(title=color_key)))
-    else:
-        import plotly.express as px
-        categories = values.astype(object).where(values.notna(), "missing").astype(str)
-        for index, category in enumerate(categories.unique()):
-            selected_nodes = categories.index[categories == category]
-            color = px.colors.qualitative.Plotly[index % len(px.colors.qualitative.Plotly)]
-            figure.add_scatter(x=[positions[node][0] for node in selected_nodes], y=[positions[node][1] for node in selected_nodes],
-                               mode="markers", text=list(selected_nodes), name=category,
-                               marker=dict(size=8, color=color), line=dict(color=color))
-    figure.update_layout(title=f"Feature correlation network · {color_key}", height=600, showlegend=not pd.api.types.is_numeric_dtype(values), meta={"scmm_cmap": cmap})
-    _plotly_with_export(st, figure, "feature_network")
 
 
 def _correlation_distribution_ui(st, data):
@@ -2340,8 +2498,11 @@ def _correlation_distribution_ui(st, data):
 
 
 def _association_ui(st, data):
-    import plotly.graph_objects as go
+    from functools import partial
+
     from scMM.analysis.statistics import numeric_association
+    from scMM.plot.association import association_figure, redraw_association
+    from scMM.plot.density import CONTOUR_PALETTES
 
     st.subheader("两变量相关性：特征 / 数值型 obs")
     active_features = set(data.var_names[data.feature_keep_mask()].astype(str))
@@ -2357,6 +2518,15 @@ def _association_ui(st, data):
     include_zeros = a.checkbox("相关性使用零值", value=True)
     confidence = b.number_input("拟合均值置信水平", .8, .999, .95)
     seed = c.number_input("相关性随机种子", 0, 2147483647, 42)
+    style = a.selectbox("相关性图样式", ["Scatter", "Hexbin", "Contour"], key="association_style")
+    cmap, gridsize, filled, contour_points = "viridis", 35, True, True
+    if style != "Scatter":
+        palettes = CONTOUR_PALETTES if style == "Contour" else ["viridis", "plasma", "magma", "cividis"]
+        cmap = b.selectbox("密度色图", palettes, key=f"association_cmap_{style}")
+        gridsize = c.slider("密度网格数", 8, 100, 35, key="association_density_grid")
+        if style == "Contour":
+            filled = b.checkbox("填充等高线色带", value=True, key="association_contour_fill")
+            contour_points = c.checkbox("叠加原始散点", value=True, key="association_contour_points")
     if st.button("计算相关性与置换检验"):
         x, y = _gate_values(data, coordinates[xname]), _gate_values(data, coordinates[yname])
         mask = data.cell_keep_mask()
@@ -2370,21 +2540,17 @@ def _association_ui(st, data):
     if stored is None:
         return
     x_label, y_label, result = stored
-    line, points = result["line"], result["points"]
-    figure = go.Figure()
-    figure.add_scatter(x=line.x, y=line.lower, mode="lines", line=dict(width=0), name="CI lower", showlegend=False)
-    figure.add_scatter(x=line.x, y=line.upper, mode="lines", fill="tonexty", line=dict(width=0), name=f"{result['confidence']:.0%} CI", fillcolor="rgba(37,99,235,.18)")
-    figure.add_scatter(x=points.x, y=points.y, mode="markers", name="cells", marker=dict(size=5, opacity=.6))
-    figure.add_scatter(x=line.x, y=line.fit, mode="lines", name="OLS fit")
-    figure.update_layout(title=f"R²={result['r2']:.4f}; permutation p={result['permutation_p']:.4g}; n={result['n']}",
-                         xaxis_title=x_label, yaxis_title=y_label, height=600)
-    _plotly_with_export(st, figure, "numeric_association")
+    options = dict(style=style, gridsize=gridsize, filled=filled, contour_points=contour_points)
+    figure = association_figure(result, x_label, y_label, cmap=cmap, **options)
+    redraw = partial(redraw_association, result=result, **options) if style != "Scatter" else None
+    _plotly_with_export(st, figure, "numeric_association", redraw=redraw)
     st.caption(f"Pearson r 双侧置换检验，{result['permutations']} 次置换；阴影为 OLS 拟合均值的置信区间。")
 
 
 def _render_shap_plots(st, analyzer):
-    import matplotlib as mpl
-    import matplotlib.pyplot as plt
+    from functools import partial
+    from scMM.i18n import tr
+    from scMM.plot.shap_view import interactive_shap, redraw_shap
 
     if not hasattr(analyzer, "shap_explanation_"):
         return
@@ -2394,7 +2560,7 @@ def _render_shap_plots(st, analyzer):
     output_index = a.selectbox("SHAP 解释类别", range(len(outputs)),
                                 index=1 if len(outputs) == 2 else 0,
                                 format_func=lambda index: outputs[index], key="shap_output")
-    kinds = {"特征重要性条形图": "bar", "蜂群图": "beeswarm", "特征依赖图": "dependence"}
+    kinds = {"特征重要性条形图": "bar", "蜂群图": "beeswarm", "特征依赖图": "dependence", "单细胞瀑布图": "waterfall", "SHAP 贡献热图": "heatmap"}
     index, help_text = _choice("supervised.shap_plot", list(kinds))
     plot_label = b.selectbox("SHAP 图形", list(kinds), index=index, help=help_text, key="shap_plot_kind")
     value, help_text = _parameter("supervised.shap_top", 20)
@@ -2403,56 +2569,48 @@ def _render_shap_plots(st, analyzer):
     if kinds[plot_label] == "dependence":
         a, b = st.columns(2)
         feature = a.selectbox("依赖图特征", analyzer.feature_names, key="shap_dependence_feature")
-        color = b.selectbox("依赖图颜色特征", ["同一特征", *analyzer.feature_names], key="shap_dependence_color")
-        color_feature = feature if color == "同一特征" else color
-    with st.expander("SHAP 绘图与导出参数"):
-        a, b, c = st.columns(3)
-        width = a.number_input("SHAP 宽度（inch）", 3.0, 30.0, 9.0, .5)
-        height = b.number_input("SHAP 高度（inch）", 3.0, 30.0, max(5., min(15., top * .3 + 2)), .5)
-        dpi = c.number_input("SHAP DPI", 72, 600, 200)
-        point_size = a.number_input("SHAP 点面积（pt²）", .1, 500., 16., 1.)
-        alpha = b.number_input("SHAP 透明度", .05, 1., .8, .05)
-        font_size = c.number_input("SHAP 字号", 6, 30, 10)
-        cmap = a.selectbox("SHAP cmap", ["coolwarm", "viridis", "plasma", "RdBu_r", "Spectral"])
-    fig = None
-    try:
-        fig = analyzer.shap_figure(plot_type=kinds[plot_label], class_index=output_index, max_display=top,
-                                   feature=feature, color_feature=color_feature, width=width, height=height,
-                                   point_size=point_size, alpha=alpha, cmap=cmap, font_size=font_size)
-        st.pyplot(fig, use_container_width=True)
-        a, b = st.columns(2)
-        with mpl.rc_context({"svg.fonttype": "none"}):
-            for target, file_format in [(a, "svg"), (b, "png")]:
-                buffer = io.BytesIO()
-                fig.savefig(buffer, format=file_format, dpi=dpi, bbox_inches="tight")
-                if target.button(f"下载 SHAP {file_format.upper()}", key=f"shap_download_{file_format}"):
-                    description = f"{plot_label}_{analyzer.model_name_}_{outputs[output_index]}_{feature or 'Top'+str(top)}"
-                    _save_image(st, buffer.getvalue(), _image_filename("SHAP", file_format, title=description))
-        values = np.asarray(analyzer.shap_explanation_.values)
-        selected_values = values[..., output_index] if values.ndim == 3 else values
-        table = pd.DataFrame({"feature": analyzer.feature_names, "mean_abs_shap": np.mean(np.abs(selected_values), axis=0)}).sort_values("mean_abs_shap", ascending=False)
-        st.dataframe(table.head(int(top)), hide_index=True, use_container_width=True)
-        st.caption(
-            f"解释输出：{outputs[output_index]}；使用已计算的 {len(values)} 个测试集细胞。"
-            "条形图展示平均绝对 SHAP 值；蜂群图展示影响方向和特征值；依赖图展示特征值与 SHAP 值的关系。"
-            "横轴/颜色中的特征值采用解释器保存的模型输入尺度，含标准化步骤的模型可能显示标准化值。SVG 保留文字对象。"
-        )
-    except Exception as exc:
-        st.error(f"SHAP 绘图失败：{exc}")
-    finally:
-        if fig is not None:
-            plt.close(fig)
+        color_feature = b.selectbox("依赖图颜色特征", [None, *analyzer.feature_names],
+                                    format_func=lambda value: value if value is not None else "同一特征",
+                                    key="shap_dependence_color") or feature
+    kind = kinds[plot_label]
+    sample = st.selectbox("解释的细胞", range(len(analyzer.shap_obs_names_)),
+                          format_func=lambda i: str(analyzer.shap_obs_names_[i]),
+                          key="shap_cell") if kind == "waterfall" else 0
+    cmap = b.selectbox("SHAP cmap", ["RdBu_r", "viridis", "plasma", "coolwarm"], key="shap_cmap")
+    explanation = analyzer.shap_explanation_
+    if np.asarray(explanation.values).ndim == 3:
+        explanation = explanation[..., output_index]
+    fig = interactive_shap(explanation, analyzer.shap_obs_names_, kind, top, feature=feature,
+                           color_feature=color_feature, sample=sample, cmap=cmap)
+    description = f"{tr(plot_label)} · {outputs[output_index]}"
+    if kind == "waterfall":
+        description += f" · {analyzer.shap_obs_names_[sample]}"
+    fig.update_layout(title=description, meta=dict(scmm_cmap=cmap))
+    if kind in {"beeswarm", "dependence"}:
+        fig.update_layout(margin=dict(l=100, b=85))
+    redraw = partial(redraw_shap, analyzer=analyzer, kind=kind, class_index=output_index,
+                     top=top, feature=feature, color_feature=color_feature, sample=sample)
+    _plotly_with_export(st, fig, "shap_" + kind, redraw=redraw)
+    st.caption("SHAP 解释最终拟合的模型。特征值采用模型输入尺度。")
+    if not analyzer.has_holdout_:
+        st.caption("SHAP 使用训练细胞。模型性能图使用交叉验证的折外预测。")
+    table = pd.DataFrame({"feature": analyzer.feature_names,
+                          "mean_abs_shap": np.abs(explanation.values).mean(axis=0)})
+    st.dataframe(table.nlargest(top, "mean_abs_shap"), hide_index=True)
 
 
 def _render_supervised_plots(st, analyzer):
     import plotly.express as px
     import plotly.graph_objects as go
+    from scMM.analysis.linear import linear_result
+    from scMM.plot.linear import component_labels
 
     result = analyzer.result_
     qc = result["model_qc"]
     columns = st.columns(4)
-    for column, (name, value) in zip(columns, [("R²", qc["r2"]), ("Q²", qc["q2"]), ("PR-AUC", qc["pr_auc_macro"]), ("Brier", qc["brier_macro"])]):
+    for column, (name, value) in zip(columns, [("R²", qc["r2"]), ("Q²", qc["q2"]), ("Macro AP", qc["pr_auc_macro"]), ("Brier", qc["brier_macro"])]):
         column.metric(name, f"{value:.3f}")
+    st.caption("性能图使用独立测试集预测。" if analyzer.has_holdout_ else "性能图使用交叉验证的折外预测。")
     st.caption(qc["definition"])
 
     roc = go.Figure()
@@ -2462,11 +2620,23 @@ def _render_supervised_plots(st, analyzer):
     roc.update_layout(title="ROC", xaxis_title="False positive rate", yaxis_title="True positive rate", height=500)
     _plotly_with_export(st, roc, "supervised_roc")
 
-    if str(analyzer.model_name_).lower() in {"lda", "plsda", "pls-da"}:
-        key = "X_lda" if str(analyzer.model_name_).lower() == "lda" else "X_plsda"
+    key = getattr(analyzer, "latent_key_", None)
+    if key is not None:
+        record = linear_result(analyzer.data, key)
         scores = np.asarray(analyzer.data.obsm[key])[analyzer.valid_mask]
-        latent = pd.DataFrame({"component 1": scores[:, 0], "component 2": scores[:, 1], "class": analyzer.y, "cell": analyzer.obs_names.astype(str)})
-        figure = px.scatter(latent, x="component 1", y="component 2", color="class", hover_name="cell", title=f"{analyzer.model_name_.upper()} 潜变量得分图")
+        labels = component_labels(record)
+        y = scores[:, 1]
+        if len(labels) == 1:
+            y = pd.Categorical(analyzer.y, categories=analyzer.classes_).codes.astype(float)
+            y += np.random.default_rng(analyzer.random_state).uniform(-.12, .12, len(y))
+        latent = pd.DataFrame({"component 1": scores[:, 0], "component 2": y, "class": analyzer.y, "cell": analyzer.obs_names.astype(str)})
+        figure = px.scatter(latent, x="component 1", y="component 2", color="class", hover_name="cell",
+                            title=f"{record['method']} 潜变量得分图")
+        figure.update_xaxes(title_text=labels[0])
+        if len(labels) > 1:
+            figure.update_yaxes(title_text=labels[1])
+        else:
+            figure.update_yaxes(title_text="Class", tickvals=list(range(len(analyzer.classes_))), ticktext=analyzer.classes_)
         figure.update_layout(height=540)
         _plotly_with_export(st, figure, "supervised_latent")
 
@@ -2475,15 +2645,19 @@ def _render_supervised_plots(st, analyzer):
     for name, values in analyzer.precision_recall_curves().items():
         pr_figure.add_scatter(x=values["recall"], y=values["precision"], mode="lines", name=f"{name} (AP={values['average_precision']:.3f})")
     pr_figure.update_layout(title="Precision–Recall", xaxis_title="Recall", yaxis_title="Precision", height=470)
+    pr_figure.update_xaxes(range=[0, 1])
+    pr_figure.update_yaxes(range=[0, 1])
     _plotly_with_export(st, pr_figure, "precision_recall", container=left)
     calibration_figure = go.Figure()
     calibration_figure.add_scatter(x=[0, 1], y=[0, 1], mode="lines", line=dict(dash="dash"), name="ideal")
     for name, values in analyzer.calibration_curves().items():
         calibration_figure.add_scatter(x=values["mean_predicted_probability"], y=values["fraction_positive"], mode="lines+markers", name=name)
-    calibration_figure.update_layout(title="校正曲线", xaxis_title="Mean predicted probability", yaxis_title="Fraction positive", height=470)
+    calibration_figure.update_layout(title="校准曲线", xaxis_title="Mean predicted probability", yaxis_title="Fraction positive", height=470)
+    calibration_figure.update_xaxes(range=[0, 1])
+    calibration_figure.update_yaxes(range=[0, 1])
     _plotly_with_export(st, calibration_figure, "calibration", container=right)
     confusion = px.imshow(result["confusion_matrix"], x=analyzer.classes_.astype(str), y=analyzer.classes_.astype(str), text_auto=True, labels={"x": "Predicted", "y": "True"}, title="混淆矩阵")
-    confusion.update_layout(height=470)
+    confusion.update_layout(height=470, xaxis_type="category", yaxis_type="category")
     _plotly_with_export(st, confusion, "confusion_matrix")
 
 
@@ -2502,7 +2676,15 @@ def page_analysis():
         st.warning("请先加载数据。")
         return
     _file_label_tool(st, data)
-    stats_tab, network_tab, supervised_tab = st.tabs(["差异与 Marker", "相关网络", "监督学习 / SHAP"])
+    from scMM import plugin_ui
+
+    estimators = plugin_ui.registry(st).algorithms("supervised")
+    stats_tab, wgcna_tab, correlation_tab, supervised_tab, trend_tab = plugin_ui.tabs(
+        st, "analysis", ["差异与 Marker", "WGCNA", "相关性分析", "监督学习 / SHAP", "趋势分析"])
+    with trend_tab:
+        from scMM.trends_ui import render_trends
+        render_trends(st, data, terminal)
+        plugin_ui.sections(st, "analysis", "trends")
     with stats_tab:
         group_options = data.obs.columns.astype(str).tolist()
         group_index, group_help = _choice("analysis.group_key", group_options)
@@ -2532,46 +2714,51 @@ def page_analysis():
             _targeted_analysis(st, data, group_key)
         else:
             _render_differential_plots(st, data)
-        _heatmap_ui(st, data, "differential")
-    with network_tab:
-        a, b = st.columns(2)
-        threshold_default, threshold_help = _parameter("analysis.correlation_threshold", 0.7)
-        threshold = a.number_input("|相关系数|阈值", 0.0, 1.0, float(threshold_default), help=threshold_help)
-        top_default, top_help = _bounded_default("analysis.top_features", min(100, data.n_vars), 2, min(5000, data.n_vars))
-        top_features = b.number_input("Top variable features", 2, min(5000, data.n_vars), int(top_default), help=top_help)
-        method_index, method_help = _choice("analysis.correlation_method", ["pearson", "spearman", "kendall"])
-        method = st.selectbox("相关方法", ["pearson", "spearman", "kendall"], index=method_index, help=method_help)
-        if st.button("构建相关网络", type="primary"):
-            result = _execute(st, terminal, "相关网络", lambda progress: (progress(0.1, "Computing correlation matrix"), _engine(data).feature_correlation_network(method=method, min_abs_correlation=threshold, top_features=top_features), progress(0.92, "Building network"))[1], "analysis",
-                              on_success=lambda result: st.session_state.update(network=result, result_table=result[1]))
-            if result is not None: st.session_state.network = result; st.session_state.result_table = result[1]; st.rerun()
-        _network_plot(st, data)
+        _heatmap_ui(st, data, "differential", group_key=group_key)
+        plugin_ui.sections(st, "analysis", "differential")
+    with wgcna_tab:
+        from scMM.wgcna_ui import render_wgcna
+
+        render_wgcna(st, data, terminal)
+        plugin_ui.sections(st, "analysis", "wgcna")
+    with correlation_tab:
         _heatmap_ui(st, data, "correlation")
         _association_ui(st, data)
         _correlation_distribution_ui(st, data)
+        plugin_ui.sections(st, "analysis", "network")
     with supervised_tab:
+        from scMM.prediction_ui import model_controls, prediction_panel, training_report, validation_controls
+        previous = st.session_state.supervised
+        if previous is not None and previous.data is not data:
+            st.session_state.supervised = None
         label_options = data.obs.columns.astype(str).tolist()
         label_index, label_help = _choice("supervised.label", label_options)
         label = st.selectbox("标签列", label_options, index=label_index, help=label_help)
-        model_index, model_help = _choice("supervised.model", ["logistic", "random_forest", "lda", "plsda"])
-        model = st.selectbox("模型", ["logistic", "random_forest", "lda", "plsda"], index=model_index, help=model_help)
+        models = ["logistic", "random_forest", "lda", "plsda", "extra_trees", "gradient_boosting", "knn", "gaussian_nb", *estimators]
+        model_index, model_help = _choice("supervised.model", models)
+        model = st.selectbox("模型", models, index=model_index, help=model_help)
         a, b, c = st.columns(3)
         cv_default, cv_help = _parameter("supervised.cv", 5)
         cv = a.number_input("CV folds", 2, 20, int(cv_default), help=cv_help)
         split_default, split_help = _parameter("supervised.test_size", 0.2)
-        test_size = b.number_input("测试集比例", 0.05, 0.5, float(split_default), help=split_help)
+        use_holdout = b.checkbox("划分独立测试集", value=True, key="ml_use_holdout")
+        test_size = b.number_input("测试集比例", 0.05, 0.5, float(split_default), help=split_help, disabled=not use_holdout)
         smote_default, smote_help = _parameter("supervised.smote", False)
         smote = c.checkbox("SMOTE", bool(smote_default), help=smote_help)
         tree_default, tree_help = _parameter("supervised.rf_trees", 500)
-        trees = a.number_input("RF trees", 10, 5000, int(tree_default), help=tree_help)
+        trees = a.number_input("RF trees", 10, 5000, int(tree_default), help=tree_help, disabled=model not in {"random_forest","extra_trees"})
         seed_default, seed_help = _parameter("supervised.seed", 42)
         seed = b.number_input("随机种子", 0, 2_147_483_647, int(seed_default), help=seed_help)
         bins_default, bins_help = _parameter("supervised.calibration_bins", 10)
         calibration_bins = c.number_input("校正曲线分箱数", 2, 50, int(bins_default), help=bins_help)
-        model_params = {}
+        model_params = model_controls(st, model)
+        pls_permutations = 0
         if model == "plsda":
             pls_default, pls_help = _parameter("supervised.pls_components", 2)
             model_params["n_components"] = a.number_input("PLS components", 1, min(100, data.n_vars), min(int(pls_default), data.n_vars), help=pls_help)
+            permutations_default, permutations_help = _bounded_default("supervised.pls_permutations", 49, 0, 9999)
+            pls_permutations = b.number_input("PLS-DA 标签置换次数（0=跳过）", 0, 9999, int(permutations_default),
+                                              help=permutations_help, key="ml_pls_permutations")
         elif model == "lda":
             solver_index, solver_help = _choice("supervised.lda_solver", ["svd", "lsqr", "eigen"])
             solver = a.selectbox("LDA solver", ["svd", "lsqr", "eigen"], index=solver_index, help=solver_help)
@@ -2580,19 +2767,34 @@ def page_analysis():
                 shrink_index, shrink_help = _choice("supervised.lda_shrinkage", ["none", "auto"])
                 shrinkage = b.selectbox("LDA shrinkage", ["none", "auto"], index=shrink_index, help=shrink_help)
                 model_params["shrinkage"] = None if shrinkage == "none" else shrinkage
-        if st.button("训练、交叉验证并生成质控", type="primary"):
+        if model in estimators and estimators[model].parameters:
+            model_params = estimators[model].parameters(st, data, f"plugin_supervised_{model}")
+        group_key, heldout, objective, grid_text, can_split = validation_controls(st,data,label,model,use_holdout=use_holdout)
+        if st.button("训练、交叉验证并生成质控", type="primary",disabled=not can_split):
             def train(progress):
+                from scMM.analysis.model_diagnostics import fitted_importance, plsda_permutation_test
+
                 progress(0.05, "Preparing labels and matrix")
-                analyzer = SupervisedAnalyzer(data, label, random_state=seed)
+                analyzer = SupervisedAnalyzer(data, label, random_state=seed, estimators=estimators)
                 params = dict(model_params)
-                if model == "random_forest": params["n_estimators"] = trees
-                progress(0.2, "Cross-validation and fitting")
-                result = analyzer.evaluate(model, cv=cv, test_size=test_size, smote=smote, model_params=params, calibration_bins=calibration_bins)
-                if model in {"lda", "plsda"}:
-                    key, columns = analyzer.store_latent_scores()
-                    progress(0.82, "保存模型结果")
-                progress(0.92, "Generating QC, PR and calibration reports")
-                test_metrics = pd.DataFrame([result["test_metrics"]], index=["holdout"])
+                if model in {"random_forest","extra_trees"}: params["n_estimators"] = trees
+                progress(0.1, "Cross-validation and fitting")
+                result = analyzer.evaluate(model, cv=cv, test_size=test_size if use_holdout else None, smote=smote, model_params=params, calibration_bins=calibration_bins,
+                                           group_key=group_key,heldout_groups=heldout,selection_metric=objective,param_grid=json.loads(grid_text),
+                                            progress=lambda fraction, message: progress(.1 + .6 * fraction, message))
+                if model in {"lda", "plsda"} and getattr(analyzer.model_.named_steps["model"],"solver","") != "lsqr":
+                    progress(0.72, "保存模型结果")
+                    analyzer.store_latent_scores()
+                progress(0.75, "特征重要性解释")
+                analyzer.feature_importance_ = fitted_importance(
+                    analyzer, progress=lambda fraction, message: progress(.75 + .09 * fraction, message))
+                if pls_permutations:
+                    progress(0.85, "PLS-DA 置换检验")
+                    analyzer.plsda_permutation_ = plsda_permutation_test(
+                        analyzer, pls_permutations, progress=lambda fraction, message: progress(.85 + .13 * fraction, message))
+                    data.uns[f"{analyzer.latent_key_}_linear"]["permutation_test"] = analyzer.plsda_permutation_
+                progress(0.99, "Generating QC, PR and calibration reports")
+                test_metrics = pd.DataFrame([result["test_metrics"]], index=[result["evaluation_source"]])
                 qc_metrics = pd.DataFrame([{key: value for key, value in result["model_qc"].items() if isinstance(value, (int, float))}], index=["model_qc"])
                 return analyzer, pd.concat([test_metrics, qc_metrics, pd.DataFrame(result["classification_report"]).T])
             result = _execute(st, terminal, "监督学习", train, "analysis",
@@ -2610,9 +2812,12 @@ def page_analysis():
             if result is not None:
                 st.rerun()
         analyzer = st.session_state.supervised
+        prediction_panel(st,data,analyzer,terminal)
         if analyzer is not None and hasattr(analyzer, "model_"):
+            training_report(st,analyzer,terminal)
             _render_shap_plots(st, analyzer)
             _render_supervised_plots(st, analyzer)
+        plugin_ui.sections(st, "analysis", "supervised")
 
 
 def page_results():
@@ -2643,6 +2848,8 @@ def page_results():
             _sticky_matrix_table(st, data, None, None)
     else:
         st.dataframe(getattr(data, table_name), use_container_width=True, height=520)
+    from scMM import plugin_ui
+
     st.subheader("分析结果")
     result = st.session_state.result_table
     if result is not None and not result.empty:
@@ -2650,6 +2857,7 @@ def page_results():
         st.download_button("下载分析结果 CSV", result.to_csv(index=True).encode("utf-8-sig"), "scmm_analysis_result.csv", "text/csv")
     else:
         st.info("尚无统计或模型结果。")
+    plugin_ui.sections(st, "results", "table")
     st.subheader("导出完整数据")
     _h5ad_save_controls(st, data)
     a, b = st.columns(2)
@@ -2668,6 +2876,7 @@ def page_results():
     if csv_download and csv_download[0] == id(data):
         b.download_button("下载数据表格", csv_download[1], "scmm_tables.zip", "application/zip", on_click="ignore", use_container_width=True)
 
+    plugin_ui.sections(st, "results", "export")
 
 def page_terminal():
     import streamlit as streamlit
@@ -2710,7 +2919,12 @@ def render_app():
         st.Page(page_results, title="结果与导出", icon="📦"),
         st.Page(page_terminal, title="运行记录", icon="🖥️"),
     ]
-    navigation = st.navigation(pages, position="sidebar", expanded=True)
+    from scMM import plugin_ui
+    from scMM.plugins import PAGE_IDS
+
+    plugin_ui.controls(st)
+    builtin_pages = {page.url_path: page_id for page, page_id in zip(pages, PAGE_IDS)}
+    navigation = st.navigation([*pages, *plugin_ui.pages(st)], position="sidebar", expanded=True)
     st.sidebar.markdown("**SCMM CyESI Workbench**")
     if st.session_state.get("background_job") is not None:
         st.header("任务正在运行")
@@ -2738,6 +2952,9 @@ def render_app():
                 f"{int(data.feature_keep_mask().sum()):,} features"
             )
     navigation.run()
+    page_id = builtin_pages.get(navigation.url_path)
+    if page_id is not None and page_id not in {"discovery", "analysis", "annotation", "preview"}:
+        plugin_ui.sections(st, page_id)
 
 
 def main():

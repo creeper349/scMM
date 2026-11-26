@@ -42,7 +42,7 @@ D:\SCMM-GUI
 双击：
 
 ```text
-setup_scmm.cmd
+install_with_python.cmd
 ```
 
 脚本会在发行目录内创建 `.scmm-env`，并安装 SCMM、Streamlit、pyOpenMS、scikit-learn、SHAP、Leiden/Louvain 等依赖。根据网速通常需要数分钟。安装不需要管理员权限。
@@ -50,7 +50,7 @@ setup_scmm.cmd
 如双击失败，可在该目录打开 PowerShell，执行：
 
 ```powershell
-.\setup_scmm.cmd
+.\setup_scmm.cmd --python python.exe
 ```
 
 若 Python 命令不是 `python`，可明确指定路径：
@@ -71,7 +71,7 @@ start_scmm.cmd
 
 ## 3. 使用已安装的 Miniconda
 
-已安装 Miniconda 时，双击 `setup_scmm.cmd` 即可创建或复用 `.scmm-env`。缺少 Python/Conda 时，脚本显示手动安装说明。安装和启动失败时保留具体错误与退出码，等待按键后关闭。
+双击 `setup_scmm.cmd` 即可创建或复用 `.scmm-env`。缺少 Conda 时，脚本自动下载官方 Miniconda，校验签名，经用户确认许可条款后安装到 `%LOCALAPPDATA%\SCMM\Miniconda3`。使用已有 Python 时可通过 `--python` 指定路径。安装和启动失败时保留具体错误与退出码，等待按键后关闭。
 
 配置逻辑全部位于 `setup_scmm.cmd`，同时兼容 Conda 和 Python venv。已有 `.ps1` 和 `install_with_python.cmd` 入口转发到这一批处理文件。`setup_scmm.cmd --check` 可只检查现有环境。
 

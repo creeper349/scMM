@@ -101,6 +101,12 @@ def load_thermo_raw(path: str, *, centroid_ms2=False):
 
             spectrum = oms.MSSpectrum()
             spectrum.setMSLevel(int(scan_filter.MSOrder))
+            polarity = str(getattr(scan_filter, "Polarity", "")).lower()
+            if polarity in {"positive", "negative", "+", "-"}:
+                settings = spectrum.getInstrumentSettings()
+                settings.setPolarity(oms.IonSource.Polarity.POSITIVE if polarity in {"positive", "+"}
+                                     else oms.IonSource.Polarity.NEGATIVE)
+                spectrum.setInstrumentSettings(settings)
             spectrum.setType(oms.SpectrumSettings.SpectrumType.CENTROID if is_centroid
                              else oms.SpectrumSettings.SpectrumType.PROFILE)
             if int(scan_filter.MSOrder) > 1:

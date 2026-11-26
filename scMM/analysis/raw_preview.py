@@ -26,6 +26,9 @@ def chromatogram_preview(
         if spec.getMSLevel() == 1
     ]
     references = np.atleast_1d(reference_mz).astype(float)
+    tolerances = np.abs(references) * float(ppm) * 1e-6
+    windows = [(f"eic_{np.format_float_positional(target, trim='-')}", low, high)
+               for target, low, high in zip(references, references - tolerances, references + tolerances)]
     rows = []
     total = max(1, len(spectra))
     for index, (frame_id, spec) in enumerate(spectra):
@@ -41,11 +44,10 @@ def chromatogram_preview(
             "rt": float(spec.getRT()),
             "tic": float(np.nansum(intensity)),
         }
-        for target in references:
-            tolerance = abs(float(target)) * float(ppm) * 1e-6
-            left = int(np.searchsorted(mz, target - tolerance, side="left"))
-            right = int(np.searchsorted(mz, target + tolerance, side="right"))
-            row[f"eic_{target:g}"] = float(np.nansum(intensity[left:right]))
+        for name, low, high in windows:
+            left = np.searchsorted(mz, low, side="left")
+            right = np.searchsorted(mz, high, side="right")
+            row[name] = float(np.nansum(intensity[left:right]))
         rows.append(row)
         if progress_callback is not None and (index % max(1, total // 100) == 0):
             progress_callback((index + 1) / total, f"读取 MS1 帧 {index + 1}/{total}")
@@ -99,7 +101,7 @@ def cell_detection_preview(
         )
         for target in references:
             column = int(np.abs(columns - target).argmin())
-            frame[f"m/z {target:g}"] = signal.iloc[:, column].to_numpy(dtype=float)
+            frame[f"m/z {np.format_float_positional(target, trim='-')}"] = signal.iloc[:, column].to_numpy(dtype=float)
         frame["cell_window"] = np.asarray(payload["cell_mask"], dtype=bool)
         frame["cell_apex"] = False
         frame.iloc[np.asarray(payload["cell_idx"], dtype=int), frame.columns.get_loc("cell_apex")] = True

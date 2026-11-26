@@ -21,6 +21,48 @@ def test_group_tests_and_permutation_association():
     assert (result["line"].upper >= result["line"].lower).all()
 
 
+def test_association_switches_density_style_without_recomputing_and_exports_svg():
+    import json
+
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string("""
+import numpy as np
+import streamlit as st
+from scMM.file.data import CyESIData
+from scMM.i18n import localize
+from scMM.webapp import _association_ui, _state
+_state(st)
+if st.session_state.data is None:
+    rng = np.random.default_rng(9)
+    x = rng.normal(size=110)
+    st.session_state.data = CyESIData(np.column_stack([x, x + rng.normal(size=len(x))]))
+_association_ui(localize(st), st.session_state.data)
+""", default_timeout=30).run()
+    next(button for button in app.button if button.label == "计算相关性与置换检验").click().run()
+    result = app.session_state.association_result[2]
+    for style in ("Hexbin", "Contour"):
+        app.selectbox(key="association_style").set_value(style).run()
+        assert not app.exception and not app.error
+        assert app.session_state.association_result[2] is result
+        spec = json.loads(app.get("plotly_chart")[0].proto.spec)
+        assert spec["layout"]["meta"]["scmm_density_style"] == style
+        assert any(trace.get("name") == "OLS fit" for trace in spec["data"])
+        assert any(trace.get("fill") == "tonexty" for trace in spec["data"])
+    app.checkbox(key="association_contour_fill").uncheck()
+    app.checkbox(key="association_contour_points").uncheck().run()
+    spec = json.loads(app.get("plotly_chart")[0].proto.spec)
+    assert spec["layout"]["shapes"] and not spec["layout"]["meta"]["scmm_overlay_points"]
+    assert all(shape["fillcolor"] == "rgba(0,0,0,0)" for shape in spec["layout"]["shapes"])
+    app.button(key="numeric_association_export_open").click().run()
+    assert app.selectbox(key="numeric_association_cmap").value == "Lavender to gold"
+    app.button(key="numeric_association_export_open").click()
+    app.button(key="numeric_association_preview").click().run()
+    assert not app.exception and not app.error
+    svg = app.session_state["numeric_association_matplotlib_preview"]["payload"]
+    assert b"<text" in svg and b"OLS fit" in svg and b"95% CI" in svg and b"Permutation p" in svg
+
+
 def test_differential_summary_fc_direction_and_thresholds():
     result = pd.DataFrame({"feature_id": ["up", "down", "weak", "equal", "untested"],
                            "log2_fold_change": [2., -2., .5, 0., 3.],

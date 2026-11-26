@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pandas as pd
 
@@ -31,6 +33,29 @@ def test_reduction_clustering_and_differential(tmp_path):
     result = engine.differential_features("group", "a", "b")
     assert {"p_value", "fdr", "log2_fold_change"} <= set(result.columns)
     assert np.all(result["fdr"].between(0, 1))
+
+
+def test_rerunning_using_the_same_output_replaces_results_and_parameters(tmp_path):
+    data = _data()
+    engine = PlotEngine.from_adata(data, tmp_path, copy=False)
+    engine.reduce_dimension("pca", n_components=2, store_key="X_recomputed")
+    old_scores = data.obsm["X_recomputed"].copy()
+    engine.reduce_dimension("pca", n_components=3, scale=False, store_key="X_recomputed")
+    assert data.obsm["X_recomputed"].shape == (data.n_obs, 3)
+    assert not np.allclose(data.obsm["X_recomputed"][:, :2], old_scores)
+    assert data.varm["X_recomputed_loadings"].shape == (data.n_vars, 3)
+    assert data.uns["X_recomputed_linear"]["eigenvalues"].shape == (3,)
+
+    for k in (2, 3):
+        engine.cluster_cells("kmeans", use_rep="X_recomputed", n_clusters=k, key_added="recomputed")
+        assert data.obs["recomputed"].nunique() == k
+        assert json.loads(data.uns["cluster_runs"]["recomputed"])["parameters"]["n_clusters"] == k
+
+    for components in (2, 3):
+        engine.trajectory("diffusion_pseudotime", use_rep="X_recomputed", n_neighbors=6, n_components=components,
+                          key_added="time", root_cell=data.obs_names[components])
+        assert data.obsm["X_diffmap"].shape == (data.n_obs, components)
+        assert data.obs["time"].iloc[components] == 0.
 
 
 def test_graph_clustering_writes_labels_to_obs(tmp_path):

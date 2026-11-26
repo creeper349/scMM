@@ -37,6 +37,19 @@ def test_logistic_evaluation_and_roc():
     )
 
 
+def test_cv_only_uses_out_of_fold_predictions_and_trains_on_all_cells():
+    data = _classification_data()
+    data.obs["donor"] = np.tile(np.repeat(list("abcde"), 6), 2)
+    analyzer = SupervisedAnalyzer(data, "group")
+    result = analyzer.evaluate("logistic", cv=3, test_size=None, group_key="donor", param_grid={"C":[.1, 1.]})
+    assert result["evaluation_source"] == "out_of_fold"
+    assert analyzer.partition_.partition.eq("train").all()
+    assert analyzer.partition_.groupby("group").fold.nunique().eq(1).all()
+    np.testing.assert_array_equal(analyzer.probabilities_, analyzer.cv_probabilities_)
+    assert not np.allclose(analyzer.probabilities_, analyzer.model_.predict_proba(analyzer.X))
+    assert result["confusion_matrix"].sum() == data.n_obs
+
+
 def test_plsda_uses_classifier_interface():
     data = _classification_data()
     analyzer = SupervisedAnalyzer(data, "group")
@@ -49,6 +62,11 @@ def test_plsda_uses_classifier_interface():
     assert data.obsm[key].shape == (data.n_obs, 2)
     assert columns == ["PLSDA1", "PLSDA2"]
     assert columns[0] in data.obs
+    pls = analyzer.model_.named_steps["model"].model_
+    record = data.uns["X_plsda_linear"]
+    np.testing.assert_allclose(data.varm["X_plsda_loadings"], pls.x_loadings_)
+    np.testing.assert_allclose(record["eigenvalues"], np.var(pls.x_scores_, axis=0, ddof=1))
+    np.testing.assert_allclose(record["eigenvalue_ratio"].sum(), 1.0)
 
 
 def test_lda_binary_scores_are_plot_ready():
@@ -60,6 +78,85 @@ def test_lda_binary_scores_are_plot_ready():
     assert columns == ["LDA1"]
     assert data.obsm[key].shape == (data.n_obs, 2)
     assert np.allclose(data.obsm[key][:, 1], 0)
+    record = data.uns["X_lda_linear"]
+    assert record["components"] == ["LD1"]
+    np.testing.assert_allclose(record["eigenvalue_ratio"], [1.0])
+    assert record["eigenvalues"][0] > 0
+    assert data.varm["X_lda_loadings"].shape == (data.n_vars, 1)
+
+
+def test_pca_statistics_and_loadings_follow_var_order_after_h5ad_roundtrip(tmp_path):
+    from sklearn.preprocessing import StandardScaler
+    from scMM.analysis.linear import linear_result
+    from scMM.plot.engine import PlotEngine
+
+    data = _classification_data()
+    keep = np.array([True, False, True, True, False, True])
+    data.ensure_matrix_layers()
+    data.set_feature_filter("test", keep)
+    scores = PlotEngine(data, copy=False).pca(n_components=3)
+    restored = CyESIData.read(data.save(tmp_path / "linear.h5ad"))
+    record = linear_result(restored, "X_pca")
+    assert record["source_layer"] == "raw"
+    np.testing.assert_allclose(restored.uns["pca"]["variance"], record["eigenvalues"])
+    np.testing.assert_allclose(np.var(scores, axis=0, ddof=1), record["eigenvalues"])
+    np.testing.assert_allclose(StandardScaler().fit_transform(data.X[:, keep].astype(float)) @ restored.varm["PCs"][keep], scores)
+    assert np.isnan(restored.varm["PCs"][~keep]).all()
+    sliced = restored[:, ["102", "100"]]
+    np.testing.assert_allclose(sliced.varm["PCs"], restored.varm["PCs"][[2, 0]])
+
+
+def test_lda_eigen_shrinkage_preserves_fitted_eigensystem():
+    from scipy.linalg import eigh
+    from sklearn.covariance import ledoit_wolf
+    from sklearn.preprocessing import StandardScaler
+
+    data = _classification_data()
+    data.obs["group"] = np.repeat(["A", "B", "C"], 20)
+    analyzer = SupervisedAnalyzer(data, "group")
+    analyzer.evaluate("lda", cv=3, model_params={"solver": "eigen", "shrinkage": "auto"})
+    analyzer.store_latent_scores()
+    model = analyzer.model_.named_steps["model"]
+    fit_X = analyzer.model_.named_steps["scale"].transform(analyzer.X_train_)
+    scaler = StandardScaler()
+    covariance, _ = ledoit_wolf(scaler.fit_transform(fit_X))
+    covariance *= np.outer(scaler.scale_, scaler.scale_)
+    eig = eigh(covariance - model.covariance_, model.covariance_, eigvals_only=True)[::-1][:2]
+    np.testing.assert_allclose(data.uns["X_lda_linear"]["eigenvalues"], eig)
+    np.testing.assert_allclose(data.varm["X_lda_loadings"], model.scalings_[:, :2])
+
+
+def test_grouped_plsda_permutation_uses_training_groups_and_refits(tmp_path):
+    from scMM.analysis.model_diagnostics import _label_permuter, plsda_permutation_test
+
+    data = _classification_data()
+    data.obs["donor"] = np.repeat([f"group_{i}" for i in range(10)], 6)
+    analyzer = SupervisedAnalyzer(data, "group")
+    analyzer.evaluate("plsda", cv=2, group_key="donor", heldout_groups=["group_0", "group_5"],
+                      param_grid={"n_components": [1, 2]})
+    assert set(analyzer.validation_groups_).isdisjoint({"group_0", "group_5"})
+    permute, mode = _label_permuter(analyzer.y_train_, analyzer.validation_groups_)
+    shuffled = pd.DataFrame({"donor": analyzer.validation_groups_, "label": permute(np.random.default_rng(1))})
+    assert mode == "groups" and shuffled.groupby("donor").label.nunique().eq(1).all()
+    result = plsda_permutation_test(analyzer, 7)
+    assert result["unit"] == mode and result["scores"].size == 7
+    assert result["observed"] == analyzer.fold_scores_.balanced_accuracy.mean()
+    assert result["p_value"] == (1 + (result["scores"] >= result["observed"]).sum()) / 8
+    key, _ = analyzer.store_latent_scores()
+    data.uns[f"{key}_linear"]["permutation_test"] = result
+    restored = CyESIData.read(data.save(tmp_path / "pls.h5ad"))
+    np.testing.assert_array_equal(restored.uns[f"{key}_linear"]["permutation_test"]["scores"], result["scores"])
+
+
+def test_feature_importance_uses_validation_folds_without_a_holdout():
+    from scMM.analysis.model_diagnostics import fitted_importance
+
+    analyzer = SupervisedAnalyzer(_classification_data(), "group")
+    analyzer.evaluate("gaussian_nb", cv=3, test_size=None)
+    source, importance = fitted_importance(analyzer)
+    assert source == "cross_validation"
+    assert importance.index.tolist() == analyzer.feature_names
+    assert np.isfinite(importance).to_numpy().all()
 
 
 def test_shap_native_plots_and_svg_export(tmp_path):
@@ -90,3 +187,37 @@ def test_shap_multiclass_output_selection():
     assert analyzer.shap_output_names() == ["a", "b", "c"]
     fig = analyzer.shap_figure(plot_type="bar", class_index=2, max_display=3)
     plt.close(fig)
+
+
+def test_interactive_shap_waterfall_top_one_preserves_contributions_and_endpoints():
+    from shap import Explanation
+
+    from scMM.plot.shap_view import interactive_shap
+
+    explanation = Explanation(
+        values=np.array([[.75, -.5, .25], [1.5, .6, -.2]]),
+        base_values=np.array([.4, -.2]),
+        feature_names=["Baseline", "760.58508", "Output"],
+    )
+    trace = interactive_shap(explanation, ["4100", "4158"], "waterfall", 1, sample=1).data[0]
+    assert trace.orientation == "h"
+    assert len(set(trace.y)) == 4 and "Other features" in trace.y[-2]
+    assert trace.y[1].startswith("Baseline")
+    np.testing.assert_allclose(trace.x, [-.2, 1.5, .4, 0])
+    assert float(trace.text[-1]) == 1.7
+
+
+def test_interactive_shap_bar_and_heatmap_keep_the_same_rank_and_values():
+    from shap import Explanation
+
+    from scMM.plot.shap_view import interactive_shap
+
+    values = np.array([[0., 2., -3.], [2., 0., -1.]])
+    explanation = Explanation(values=values, feature_names=["101.01", "760.58", "1000.40"])
+    cells = ["1", "10815"]
+    bar = interactive_shap(explanation, cells, "bar", 3)
+    heatmap = interactive_shap(explanation, cells, "heatmap", 3)
+    assert list(bar.data[0].y) == list(heatmap.data[0].y) == ["1000.40", "101.01", "760.58"]
+    np.testing.assert_array_equal(bar.data[0].x, [2., 1., 1.])
+    np.testing.assert_array_equal(heatmap.data[0].z, values[:, [2, 0, 1]].T)
+    assert list(heatmap.data[0].x) == cells

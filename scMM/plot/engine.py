@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+import json
 
 import anndata as ad
 import matplotlib.pyplot as plt
@@ -16,11 +16,6 @@ from scipy.sparse.csgraph import minimum_spanning_tree, shortest_path
 from sklearn.cluster import AgglomerativeClustering, DBSCAN, KMeans
 from sklearn.decomposition import PCA
 from sklearn.manifold import Isomap, LocallyLinearEmbedding, SpectralEmbedding, TSNE
-from sklearn.metrics import (
-    calinski_harabasz_score,
-    davies_bouldin_score,
-    silhouette_score,
-)
 from sklearn.preprocessing import StandardScaler
 
 
@@ -88,9 +83,12 @@ class PlotEngine:
         return np.asarray(self.adata.obsm[key], dtype=float)[self._cell_mask()]
 
     def _store_embedding(self, key, values):
+        from ..analysis.linear import clear_linear_result
+
         values = np.asarray(values, dtype=float)
         full = np.full((self.adata.n_obs, values.shape[1]), np.nan, dtype=float)
         full[self._cell_mask()] = values
+        clear_linear_result(self.adata, key)
         self.adata.obsm[key] = full
         self.adata.uns[f"{key}_source_layer"] = str(self.adata.uns.get("active_layer", "X"))
         return values
@@ -104,7 +102,10 @@ class PlotEngine:
         random_state=42,
         store_key="X_pca",
     ):
+        from ..analysis.linear import store_linear_result
+
         X = self._get_X()
+        features = self._feature_index_array()
         if scale or zero_center:
             X = StandardScaler(
                 with_mean=zero_center,
@@ -122,6 +123,13 @@ class PlotEngine:
             "zero_center": bool(zero_center),
             "explained_variance_ratio": model.explained_variance_ratio_,
         }
+        store_linear_result(
+            self.adata, store_key, features, model.components_.T, method="PCA",
+            eigenvalues=model.explained_variance_, eigenvalue_ratio=model.explained_variance_ratio_,
+            eigenvalue_basis="covariance", source_layer=self.adata.uns[f"{store_key}_source_layer"],
+            singular_values=model.singular_values_, n_fit_cells=X.shape[0], scale=bool(scale),
+            zero_center=bool(zero_center), random_state=random_state,
+        )
         return embedding
 
     def umap(
@@ -171,19 +179,20 @@ class PlotEngine:
         scale=True,
         random_state=42,
         store_key=None,
+        algorithm=None,
         **kwargs,
     ):
         """Run a supported embedding and store it in ``adata.obsm``."""
         method = str(method).lower()
         store_key = store_key or f"X_{method}"
-        if method == "pca":
+        if algorithm is None and method == "pca":
             return self.pca(
                 n_components=n_components,
                 scale=scale,
                 random_state=random_state,
                 store_key=store_key,
             )
-        if method == "umap":
+        if algorithm is None and method == "umap":
             return self.umap(
                 use_rep=use_rep,
                 n_components=n_components,
@@ -200,7 +209,11 @@ class PlotEngine:
         if scale:
             X = StandardScaler().fit_transform(X)
         components = min(int(n_components), X.shape[1], max(1, X.shape[0] - 1))
-        if method in {"tsne", "t-sne"}:
+        if algorithm is not None:
+            embedding = np.asarray(algorithm(X, n_components=components, random_state=random_state, **kwargs))
+            if embedding.ndim != 2 or len(embedding) != len(X):
+                raise ValueError("Embedding plugins must return one row per active cell.")
+        elif method in {"tsne", "t-sne"}:
             perplexity = min(float(kwargs.pop("perplexity", 30.0)), X.shape[0] - 1)
             if components > 3:
                 kwargs.setdefault("method", "exact")
@@ -228,7 +241,8 @@ class PlotEngine:
             )
         else:
             raise ValueError("method must be pca, umap, tsne, isomap or lle")
-        embedding = model.fit_transform(X)
+        if algorithm is None:
+            embedding = model.fit_transform(X)
         self._store_embedding(store_key, embedding)
         self.adata.uns[f"{store_key}_params"] = {
             "method": method,
@@ -251,19 +265,31 @@ class PlotEngine:
         return result
 
     @staticmethod
-    def _knn(X, n_neighbors):
-        """Query Euclidean neighbors without sklearn/threadpoolctl DLL probing."""
+    def _knn(X, n_neighbors, *, metric="euclidean"):
+        """Query feature or cell neighbors with SciPy's KD-tree."""
         values = np.ascontiguousarray(X, dtype=np.float64)
+        if metric in {"correlation", "cosine"}:
+            if metric == "correlation":
+                values = values - values.mean(axis=1, keepdims=True)
+            norms = np.linalg.norm(values, axis=1, keepdims=True)
+            if np.any(norms == 0):
+                raise ValueError("Cosine or correlation distance requires nonzero feature profiles.")
+            values = values / norms
+        elif metric not in {"euclidean","cityblock"}:
+            raise ValueError(f"Unsupported neighbor distance: {metric}")
         neighbors = min(max(1, int(n_neighbors)), len(values) - 1)
         distances, indices = cKDTree(values).query(
             values,
             k=neighbors + 1,
+            p=1 if metric == "cityblock" else 2,
             workers=1,
         )
-        return (
-            np.asarray(distances, dtype=float)[:, 1:],
-            np.asarray(indices, dtype=np.int64)[:, 1:],
-        )
+        other = indices != np.arange(len(values))[:, None]
+        keep = other & (np.cumsum(other, axis=1) <= neighbors)
+        distances = distances[keep].reshape(len(values), neighbors)
+        if metric in {"correlation", "cosine"}:
+            distances = .5 * distances**2
+        return distances, indices[keep].reshape(len(values), neighbors)
 
     def _root_index(self, X, *, root_cell=None, root_obs=None, root_value=None):
         active_obs = self.adata.obs.iloc[self._cell_index()]
@@ -381,6 +407,7 @@ class PlotEngine:
         use_rep="X_pca",
         key_added="cluster",
         random_state=42,
+        algorithm=None,
         **kwargs,
     ):
         if use_rep is None:
@@ -393,20 +420,48 @@ class PlotEngine:
                     raise KeyError(f"{use_rep!r} not found in adata.obsm")
             X = self._get_rep(use_rep)
 
-        graph_methods = {"leiden", "louvain"}
-        if method in graph_methods:
+        labels = self.fit_clusters(X, method, random_state=random_state, algorithm=algorithm, **kwargs)
+        from ..analysis.clustering import internal_metrics
+        run = {
+            "method": method, "representation": use_rep, "random_state": random_state,
+            "parameters": kwargs, "plugin": algorithm is not None,
+            "layer": str(self.adata.uns.get("active_layer", "X")),
+        }
+        return self.store_cluster_labels(key_added, self._cell_index(), labels, run, internal_metrics(X, labels))
+
+    def store_cluster_labels(self, key_added, positions, labels, run, metrics):
+        """Store a fitted partition, including the exact labels selected from a parameter scan."""
+        full_labels = np.full(self.adata.n_obs, None, dtype=object)
+        full_labels[positions] = labels
+        self.adata.obs[key_added] = pd.Categorical(full_labels)
+        self.adata.uns[f"{key_added}_qc"] = {"method": run["method"], **metrics}
+        saved_runs = self.adata.uns.setdefault("cluster_runs", {})
+        try:
+            saved_runs[key_added] = json.dumps(run, default=lambda value: value.item() if isinstance(value, np.generic) else value.tolist())
+        except (TypeError, AttributeError):
+            saved_runs.pop(key_added, None)
+        return pd.Series(full_labels, index=self.adata.obs_names, name=key_added)
+
+    def fit_clusters(self, X, method, *, random_state=42, algorithm=None, **kwargs):
+        """Fit on an explicit matrix without changing the dataset."""
+        if algorithm is not None:
+            labels = np.asarray(algorithm(X, random_state=random_state, **kwargs))
+            if labels.shape != (len(X),) or pd.isna(labels).any():
+                raise ValueError("Clustering plugins must return one label per active cell.")
+            return labels.astype(str)
+        if method in {"leiden", "louvain"}:
             n_neighbors = int(kwargs.pop("n_neighbors", 15))
             resolution = float(kwargs.pop("resolution", 1.0))
             if kwargs:
                 unknown = ", ".join(sorted(kwargs))
                 raise TypeError(f"unexpected {method} parameters: {unknown}")
-            labels = self._community_labels(
+            return self._community_labels(
                 X,
                 method=method,
                 n_neighbors=n_neighbors,
                 resolution=resolution,
                 random_state=random_state,
-            )
+            ).astype(str)
         elif method == "kmeans":
             model = KMeans(random_state=random_state, **kwargs)
         elif method == "dbscan":
@@ -417,31 +472,7 @@ class PlotEngine:
             raise ValueError(
                 "method must be kmeans, dbscan, agglomerative, leiden or louvain"
             )
-        if method not in graph_methods:
-            labels = np.asarray(model.fit_predict(X)).astype(str)
-        else:
-            labels = np.asarray(labels).astype(str)
-        full_labels = np.full(self.adata.n_obs, None, dtype=object)
-        full_labels[self._cell_mask()] = labels
-        self.adata.obs[key_added] = pd.Categorical(full_labels)
-
-        unique = np.unique(labels)
-        valid = len(unique) > 1 and len(unique) < len(labels)
-        qc = {
-            "method": method,
-            "n_clusters": int(len(unique)),
-            "n_cells": int(len(labels)),
-        }
-        if valid:
-            qc.update(
-                {
-                    "silhouette": float(silhouette_score(X, labels)),
-                    "calinski_harabasz": float(calinski_harabasz_score(X, labels)),
-                    "davies_bouldin": float(davies_bouldin_score(X, labels)),
-                }
-            )
-        self.adata.uns[f"{key_added}_qc"] = qc
-        return pd.Series(full_labels, index=self.adata.obs_names, name=key_added)
+        return np.asarray(model.fit_predict(X)).astype(str)
 
     @staticmethod
     def _community_labels(
@@ -451,6 +482,7 @@ class PlotEngine:
         n_neighbors=15,
         resolution=1.0,
         random_state=42,
+        metric="euclidean",
     ):
         """Cluster a weighted kNN graph with Leiden or Louvain."""
         try:
@@ -463,7 +495,7 @@ class PlotEngine:
         if len(X) < 2:
             raise ValueError("graph clustering requires at least two cells")
         neighbors = min(max(1, int(n_neighbors)), len(X) - 1)
-        distances, indices = PlotEngine._knn(X, neighbors)
+        distances, indices = PlotEngine._knn(X, neighbors, metric=metric)
         positive = distances[distances > 0]
         scale = float(np.median(positive)) if positive.size else 1.0
         edges = {}

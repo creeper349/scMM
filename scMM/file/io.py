@@ -67,6 +67,21 @@ def orbitrap_resolution_at_mz(mz: float, resolution_200: float) -> float:
 def orbitrap_fwhm_at_mz(mz: float, resolution_200: float) -> float:
     return mz / orbitrap_resolution_at_mz(mz, resolution_200)
 
+
+def is_centroid_scan(spectrum, resolution_200):
+    kind = spectrum.getType()
+    if kind == oms.SpectrumSettings.SpectrumType.UNKNOWN and spectrum.size():
+        kind = oms.PeakTypeEstimator().estimateType(spectrum)
+        if kind == oms.SpectrumSettings.SpectrumType.UNKNOWN:
+            # Short mzXML scans sometimes carry neither a type nor enough samples
+            # for OpenMS to classify. Isolated ions have no sampled peak shoulders.
+            mz = spectrum.get_peaks()[0]
+            if not spectrum.isSorted():
+                mz = np.sort(mz)
+            widths = orbitrap_fwhm_at_mz((mz[1:] + mz[:-1]) / 2, resolution_200)
+            return bool(np.all(np.diff(mz) > 3 * widths))
+    return kind == oms.SpectrumSettings.SpectrumType.CENTROID
+
 def build_orbitrap_grid(
     mz_range=(100.0, 1000.0),
     resolution_200: float = 70000.0,
@@ -137,6 +152,7 @@ def sum_spec(
     intensity_dtype=np.float32,
     rt_range=None,
     frame_range=None,
+    lockmass_factors=None,
 ):
 
     mz_min, mz_max = map(float, mz_range)
@@ -150,15 +166,29 @@ def sum_spec(
     acc = np.zeros_like(mz_grid, dtype=np.float64)
     total_spectra = 0
 
-    for _, spec in selected_frames(exp, ms_level=ms_level, rt_range=rt_range, frame_range=frame_range):
+    for frame_id, spec in selected_frames(exp, ms_level=ms_level, rt_range=rt_range, frame_range=frame_range):
 
         mz, inten = spec.get_peaks()
         mz, inten = _prepare_sorted_unique_peaks(mz, inten)
 
         if mz.size == 0:
             continue
+        if lockmass_factors is not None:
+            mz = mz / lockmass_factors.get(frame_id, 1.0)
 
         if mz[-1] < mz_min or mz[0] > mz_max:
+            continue
+
+        if lockmass_factors is not None and is_centroid_scan(spec, resolution_200):
+            # Distribute each centroid between its two grid points. This preserves
+            # intensity and the first mass moment without bridging gaps between ions.
+            inside = (mz >= mz_min) & (mz <= mz_max)
+            mass, height = mz[inside], inten[inside]
+            right = np.clip(np.searchsorted(mz_grid, mass), 1, len(mz_grid) - 1)
+            weight = (mass - mz_grid[right - 1]) / (mz_grid[right] - mz_grid[right - 1])
+            np.add.at(acc, right - 1, height * (1 - weight))
+            np.add.at(acc, right, height * weight)
+            total_spectra += 1
             continue
 
         if zero_outside:
@@ -212,7 +242,8 @@ def extract_peaks(
     method: str = "centroid",    
     resolution_200: float = 35000.0, 
     window_fwhm_factor: float = 1.0,   
-    centroid_intensity_mode: str = "apex" 
+    centroid_intensity_mode: str = "apex",
+    mass_divisor: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
 
     # m/z values remain float64 by default because centroid locations and ppm
@@ -223,11 +254,14 @@ def extract_peaks(
     if intensity_dtype.kind != "f" or mz_dtype.kind != "f":
         raise TypeError("dtype and mz_dtype must be floating-point dtypes.")
 
-    mz = np.asarray(spec.get_peaks()[0], dtype=mz_dtype)
+    masses, intensities = spec.get_peaks()
+    mz = np.asarray(masses, dtype=mz_dtype)
+    if mass_divisor != 1.0:
+        mz = mz / mass_divisor
     # Peak localization/centroiding is kept in float64 to preserve the previous
     # numerical behavior near ppm-matching boundaries.  Only the returned peak
     # intensity vector is down-cast to the configurable storage dtype.
-    intensity = np.asarray(spec.get_peaks()[1], dtype=np.float64)
+    intensity = np.asarray(intensities, dtype=np.float64)
 
     if mz.size == 0:
         return np.array([], dtype=mz_dtype), np.array([], dtype=intensity_dtype)
@@ -385,6 +419,8 @@ def align_frame(
         out=None,
         rt_range=None,
         frame_range=None,
+        lockmass_factors=None,
+        collect_tic=False,
         **kwargs
     ):
     """Align MS1 frames to a target m/z list.
@@ -437,6 +473,7 @@ def align_frame(
     targets_sorted = targets[order]
 
     n_targets = targets_sorted.size
+    resolution = kwargs.get("resolution_200", 70000.0)
 
     spectra = []
     rt_list = []
@@ -479,17 +516,20 @@ def align_frame(
 
     for row_idx, (frame_id, spec) in enumerate(spectra):
 
-        mz, inten = extract_peaks(
-            spec,
-            dtype=dtype,
-            mz_dtype=mz_dtype,
-            prominence_ratio=kwargs.get("prominence_ratio", None),
-            distance=kwargs.get("distance", 3),
-            method=kwargs.get("method", "centroid"),
-            resolution_200=kwargs.get("resolution_200", 70000.0),
-            window_fwhm_factor=kwargs.get("window_fwhm_factor", 1.0),
-            centroid_intensity_mode=kwargs.get("centroid_intensity_mode", "apex"),
-        )
+        divisor = 1.0 if lockmass_factors is None else lockmass_factors.get(frame_id, 1.0)
+        if lockmass_factors is not None and is_centroid_scan(spec, resolution):
+            mz, inten = spec.get_peaks()
+            mz = mz / divisor
+        else:
+            mz, inten = extract_peaks(
+                spec, dtype=dtype, mz_dtype=mz_dtype, mass_divisor=divisor,
+                prominence_ratio=kwargs.get("prominence_ratio", None),
+                distance=kwargs.get("distance", 3),
+                method=kwargs.get("method", "centroid"),
+                resolution_200=resolution,
+                window_fwhm_factor=kwargs.get("window_fwhm_factor", 1.0),
+                centroid_intensity_mode=kwargs.get("centroid_intensity_mode", "apex"),
+            )
 
         if mz.size == 0:
             continue
@@ -563,5 +603,7 @@ def align_frame(
         },
         index=frame_ids,
     )
+    if collect_tic:
+        rt_df["tic"] = [spec.calculateTIC() for _, spec in spectra]
 
     return df, rt_df

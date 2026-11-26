@@ -167,7 +167,8 @@ def _mirror_dialog(st, annotation, row_id):
             fontsize = st.number_input("字号", 6., 30., 10., key="ann_mirror_font")
             dpi = st.number_input("DPI", 72, 1200, 300, key="ann_mirror_dpi")
             params = dict(width=width, height=height, dpi=dpi, font_family="sans-serif", font_size=fontsize,
-                          title=figure.layout.title.text, xlabel="m/z", ylabel="Relative intensity (%)", cmap="viridis",
+                          title=f"MS/MS mirror spectrum · {figure.layout.title.text}",
+                          xlabel="m/z", ylabel="Relative intensity (%)", cmap="viridis",
                           marker_size=10., alpha=1., line_width=linewidth, grid=False, legend=True)
             signature = repr(params) + fmt + row_id
             if st.button("预览", key="ann_mirror_preview"):
@@ -409,7 +410,8 @@ def render_annotation_page():
         return
     if "annotation_isotope" not in data.var:
         data.var["annotation_isotope"] = np.zeros(data.n_vars, dtype=np.uint8)
-    tabs = st.tabs(["1 · 同位素识别", "2 · MS1 数据库", "3 · MS/MS 匹配", "4 · 注释结果", "5 · 手动注释"])
+    from scMM import plugin_ui
+    tabs = plugin_ui.tabs(st, "annotation", ["1 · 同位素识别", "2 · MS1 数据库", "3 · MS/MS 匹配", "4 · 注释结果", "5 · 手动注释"])
     with tabs[0]:
         st.caption("调用 CyESIData.deisotope；使用 raw 层和有效细胞，保留强度矩阵与全部特征。缺失值按零值处理。")
         a, b, c = st.columns(3)
@@ -436,6 +438,7 @@ def render_annotation_page():
             if "feature_keep_annotation_isotope" in data.var:
                 data.var.loc[restored, "feature_keep_annotation_isotope"] = np.uint8(1)
             st.success("已恢复，点击刷新更新匹配。")
+        plugin_ui.sections(st, "annotation", "isotopes")
     with tabs[1]:
         st.caption("可一次选择或上传多个 CSV/TSV/SDF/JSON 数据库，合并参与匹配。多个本机路径每行一个。")
         db_path, db_upload = _path_input(st, "MS1 数据库", "database", multiple=True, types=["csv", "tsv", "sdf", "json"])
@@ -444,6 +447,7 @@ def render_annotation_page():
         available = list(DEFAULT_ADDUCTS_POS if mode == "pos" else DEFAULT_ADDUCTS_NEG if mode == "neg" else ADDUCTS)
         adducts = st.multiselect("加合模式", available, default=available, key=f"ann_adducts_{mode}", help="按离子精确质量计算；[M]+ 包含失电子质量修正。")
         ppm = _number(st, "MS1 匹配 ppm 容差", "ms1_ppm", 5., .01, 500.)
+        plugin_ui.sections(st, "annotation", "ms1")
     with tabs[2]:
         st.caption("按前体质量匹配 MS/MS 谱图。轮廓谱可设置基线、信噪比和质心提取参数。")
         msms_path, msms_upload = _path_input(st, "实测 MS/MS 文件", "measured", multiple=True, types=["raw", "mzml", "mzxml"])
@@ -503,7 +507,10 @@ def render_annotation_page():
         result = _execute(st, terminal, "物质注释", run, "annotation")
         if result is not None:
             st.success(f"已生成 {len(result)} 行注释结果。")
+        plugin_ui.sections(st, "annotation", "msms")
     with tabs[3]:
         _results(st, data, terminal)
+        plugin_ui.sections(st, "annotation", "summary")
     with tabs[4]:
         _manual_annotations(st, data)
+        plugin_ui.sections(st, "annotation", "manual")

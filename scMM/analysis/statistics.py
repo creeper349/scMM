@@ -44,6 +44,29 @@ def compare_groups(samples, method):
     return float(result.statistic), float(result.pvalue)
 
 
+def forest_effects(matrix, groups, control, levels, *, confidence=.95, log_offset=None):
+    """Differences of group means with Welch–Satterthwaite intervals."""
+    values = matrix.replace([np.inf, -np.inf], np.nan)
+    if log_offset is not None:
+        if (values + log_offset <= 0).any().any():
+            raise ValueError("取对数要求所有有效强度加偏移量后为正。")
+        values = np.log2(values + log_offset)
+    reference = values.loc[groups.eq(control)]
+    rows = []
+    for level in levels:
+        case = values.loc[groups.eq(level)]
+        difference = case.mean() - reference.mean()
+        n, m = case.count(), reference.count()
+        a, b = case.var() / n, reference.var() / m
+        se2 = a + b
+        degrees = se2**2 / (a**2 / (n - 1) + b**2 / (m - 1))
+        margin = stats.t.ppf((1 + confidence) / 2, degrees) * np.sqrt(se2)
+        rows.append(pd.DataFrame({"feature_id": values.columns, "group": level, "control": control,
+                                  "effect": difference, "lower": difference - margin, "upper": difference + margin,
+                                  "n_group": n, "n_control": m}))
+    return pd.concat(rows, ignore_index=True)
+
+
 def numeric_association(x, y, *, permutations=999, confidence=0.95, seed=42):
     """OLS mean-response interval and two-sided permutation test of Pearson r."""
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)

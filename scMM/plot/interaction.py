@@ -124,5 +124,9 @@ def constrain_zoom(figure):
             allowed = sorted(bounds)
         else:
             allowed = [lower, upper]
+        if axis.minallowed is not None:
+            allowed[0] = max(allowed[0], axis.minallowed)
+        if axis.maxallowed is not None:
+            allowed[1] = min(allowed[1], axis.maxallowed)
         axis.update(minallowed=allowed[0], maxallowed=allowed[1], range=current or bounds, autorange=False)
     return figure

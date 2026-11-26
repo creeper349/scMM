@@ -22,7 +22,7 @@ conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/ms
 
 4. 关闭 Miniconda Prompt，并重新打开终端，使 Conda 命令生效。
 
-已安装 64 位 Python 3.11 的电脑可以直接运行 `setup_scmm.cmd`。Python 和 Conda 均缺失时，脚本会显示安装说明并保留终端，完成手动安装后再次运行即可。
+可以直接运行 `setup_scmm.cmd`，缺少 Conda 时，脚本会自动下载官方 Miniconda，校验签名，经用户确认许可条款后安装到 `%LOCALAPPDATA%\SCMM\Miniconda3`。使用已有 64 位 Python 3.11 时，通过 `--python` 指定其路径。
 
 ### 2. 自动配置 SCMM
 
@@ -41,7 +41,7 @@ cd D:\SCMM\SCMM_CODE
 
 配置脚本将执行以下操作：
 
-1. 复用已有环境，或查找已安装的 Conda / Python 3.11。
+1. 复用已有环境，或查找 Conda，缺少时自动下载 Miniconda 并提示确认许可条款。也可使用 `--python` 指定 Python 3.11。
 2. 创建或复用项目目录中的 `.scmm-env`。
 3. 根据 `pyproject.toml` 检查 SCMM 和运行所需的 Python 包。
 4. 将所有缺失包合并安装，已安装项目直接跳过。
@@ -180,7 +180,7 @@ conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/ms
 
 4. Close and reopen the terminal so that the Conda command is available.
 
-Computers with 64-bit Python 3.11 can run `setup_scmm.cmd` directly. If both Python and Conda are missing, the installer displays installation instructions and keeps the terminal open. Run it again after completing the prerequisite installation.
+Run `setup_scmm.cmd` directly. When Conda is missing, setup downloads official Miniconda, verifies its signature, and asks you to accept its license before installing it in `%LOCALAPPDATA%\SCMM\Miniconda3`. To use an existing 64-bit Python 3.11, specify its path with `--python`.
 
 ### 2. Configure SCMM Automatically
 
@@ -199,7 +199,7 @@ cd D:\SCMM\SCMM_CODE
 
 The setup script performs the following operations:
 
-1. Reuses the existing environment, or finds Conda / Python 3.11.
+1. Reuses the existing environment or finds Conda. When Conda is missing, downloads Miniconda and requests license acceptance. Alternatively, uses Python 3.11 specified with `--python`.
 2. Creates or reuses `.scmm-env` in the project directory.
 3. Reads `pyproject.toml` and checks SCMM and its runtime Python distributions.
 4. Installs the missing packages in one operation and skips installed packages.

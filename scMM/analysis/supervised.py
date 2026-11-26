@@ -5,11 +5,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.special import softmax
-from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.calibration import calibration_curve
 from sklearn.cross_decomposition import PLSRegression
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import ExtraTreesClassifier, GradientBoostingClassifier, RandomForestClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.naive_bayes import GaussianNB
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
@@ -23,12 +25,11 @@ from sklearn.metrics import (
     precision_recall_curve,
     r2_score,
     roc_curve,
+    roc_auc_score,
 )
 from sklearn.model_selection import (
-    StratifiedKFold,
-    cross_val_predict,
-    cross_validate,
-    train_test_split,
+    GridSearchCV,
+    ParameterGrid,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, StandardScaler, label_binarize
@@ -74,7 +75,7 @@ class PLSDAClassifier(ClassifierMixin, BaseEstimator):
 class SupervisedAnalyzer:
     """Leakage-aware classification, validation, ROC and SHAP analysis."""
 
-    def __init__(self, data, label_key, *, layer=None, random_state=42):
+    def __init__(self, data, label_key, *, layer=None, random_state=42, estimators=None):
         if label_key not in data.obs:
             raise KeyError(f"{label_key!r} not found in data.obs")
         matrix = data.layers[layer] if layer else data.X
@@ -100,14 +101,31 @@ class SupervisedAnalyzer:
         self.y = labels.astype(str).to_numpy()[valid]
         self.obs_names = data.obs_names[valid]
         self.feature_names = data.var_names[feature_keep].astype(str).tolist()
+        self.feature_positions = np.flatnonzero(feature_keep)
+        self.feature_mz = None
+        if "mz" in data.var:
+            mz = pd.to_numeric(data.var.loc[feature_keep, "mz"], errors="coerce").to_numpy(dtype=float, copy=True)
+            if np.isfinite(mz).all() and (mz > 0).all():
+                self.feature_mz = mz
         self.random_state = int(random_state)
+        self.estimators = estimators or {}
         if len(np.unique(self.y)) < 2:
             raise ValueError("supervised analysis requires at least two classes")
 
     def _estimator(self, model, params):
         params = dict(params)
+        if model in self.estimators:
+            entry = self.estimators[model]
+            return entry.run(random_state=self.random_state, **params), entry.scale
         if model == "lda":
             return LinearDiscriminantAnalysis(**params), True
+        if model == "knn":
+            return KNeighborsClassifier(**params), True
+        if model == "gaussian_nb":
+            return GaussianNB(**params), True
+        if model == "gradient_boosting":
+            params.setdefault("random_state", self.random_state)
+            return GradientBoostingClassifier(**params), False
         if model in {"logistic", "lr"}:
             params.setdefault("max_iter", 5000)
             params.setdefault("class_weight", "balanced")
@@ -115,13 +133,14 @@ class SupervisedAnalyzer:
             return LogisticRegression(**params), True
         if model in {"plsda", "pls-da"}:
             return PLSDAClassifier(**params), True
-        if model in {"random_forest", "rf"}:
+        if model in {"random_forest", "rf", "extra_trees"}:
             params.setdefault("n_estimators", 500)
             params.setdefault("class_weight", "balanced")
             params.setdefault("random_state", self.random_state)
             params.setdefault("n_jobs", -1)
-            return RandomForestClassifier(**params), False
-        raise ValueError("model must be lda, plsda, logistic or random_forest")
+            cls = ExtraTreesClassifier if model == "extra_trees" else RandomForestClassifier
+            return cls(**params), False
+        raise ValueError(f"Unknown classifier: {model}")
 
     def build_pipeline(self, model="logistic", *, smote=False, model_params=None):
         estimator, needs_scale = self._estimator(model, model_params or {})
@@ -151,53 +170,77 @@ class SupervisedAnalyzer:
         smote=False,
         model_params=None,
         calibration_bins=10,
+        group_key=None,
+        heldout_groups=None,
+        param_grid=None,
+        selection_metric="balanced_accuracy",
+        progress=None,
     ):
         counts = pd.Series(self.y).value_counts()
         if counts.min() < 2:
             raise ValueError("every class needs at least two observations")
-        X_train, X_test, y_train, y_test, names_train, names_test = train_test_split(
-            self.X,
-            self.y,
-            self.obs_names,
-            test_size=test_size,
-            random_state=self.random_state,
-            stratify=self.y,
-        )
-        folds = min(int(cv), int(pd.Series(y_train).value_counts().min()))
-        if folds < 2:
-            raise ValueError("training data cannot support two CV folds")
+        from .prediction import fit_validation_estimator, partitions
+        groups = self.data.obs[group_key].to_numpy()[self.valid_mask] if group_key else None
+        train, test, splitter = partitions(self.y, groups, test_size, int(cv), self.random_state, heldout_groups)
+        X_train, X_test = self.X[train], self.X[test]
+        y_train, y_test = self.y[train], self.y[test]
+        names_test = self.obs_names[test]
         pipeline = self.build_pipeline(
             model, smote=smote, model_params=model_params
         )
-        splitter = StratifiedKFold(
-            n_splits=folds, shuffle=True, random_state=self.random_state
-        )
-        scoring = {
-            "accuracy": "accuracy",
-            "balanced_accuracy": "balanced_accuracy",
-            "f1_macro": "f1_macro",
-            "roc_auc": "roc_auc_ovr_weighted",
-        }
-        cv_result = cross_validate(
-            pipeline,
-            X_train,
-            y_train,
-            cv=splitter,
-            scoring=scoring,
-            return_train_score=False,
-            error_score=np.nan,
-        )
-        cv_probabilities = cross_val_predict(
-            pipeline,
-            X_train,
-            y_train,
-            cv=splitter,
-            method="predict_proba",
-            n_jobs=1,
-        )
+        best = {}
+        grid = {"model__" + name: values for name, values in (param_grid or {}).items()}
+        self.search_results_ = pd.DataFrame()
+        if grid:
+            if len(ParameterGrid(grid)) > 200:
+                raise ValueError("Choose 200 or fewer parameter combinations per search.")
+            search = GridSearchCV(pipeline, grid, cv=splitter, scoring=selection_metric, refit=False,
+                                  n_jobs=1, error_score=np.nan).fit(X_train, y_train)
+            best = {key.removeprefix("model__"):value for key,value in search.best_params_.items()}
+            pipeline.set_params(**search.best_params_)
+            self.search_results_ = pd.DataFrame(search.cv_results_)[["params","mean_test_score","std_test_score","rank_test_score"]]
+        self.training_config_ = {"params": {**(model_params or {}), **best}, "grid":param_grid or {},
+                                 "metric":selection_metric, "folds":len(splitter), "seed":self.random_state,
+                                 "group_key":group_key, "holdout_fraction":len(test)/len(self.y), "smote":bool(smote)}
+        self.validation_splits_ = splitter
+        self.validation_groups_ = None if groups is None else groups[train].astype(str)
+        self.validation_options_ = dict(grid=grid, scoring=selection_metric, cv=int(cv))
+        self.partition_ = pd.DataFrame({"partition":"train","fold":-1},index=self.obs_names)
+        self.partition_.loc[names_test,"partition"] = "test"
+        for fold, (_, validation) in enumerate(splitter, start=1):
+            self.partition_.loc[self.obs_names[train[validation]],"fold"] = fold
+        if group_key:
+            self.partition_["group"] = groups
+        classes = np.unique(y_train)
+        cv_probabilities = np.empty((len(train), len(classes)))
+        cv_prediction = np.empty_like(y_train)
+        fold_scores = []
+        for fold, (a, b) in enumerate(splitter, start=1):
+            if progress:
+                progress(.25 + .48*(fold-1)/len(splitter), f"Cross-validation {fold}/{len(splitter)}")
+            estimator = fit_validation_estimator(
+                pipeline, X_train[a], y_train[a],
+                groups=None if self.validation_groups_ is None else self.validation_groups_[a],
+                seed=self.random_state + fold, **self.validation_options_,
+            )
+            proba = estimator.predict_proba(X_train[b])
+            cv_probabilities[b] = proba
+            pred = estimator.predict(X_train[b])
+            cv_prediction[b] = pred
+            fold_scores.append({"accuracy":accuracy_score(y_train[b],pred), "balanced_accuracy":balanced_accuracy_score(y_train[b],pred),
+                                "f1_macro":f1_score(y_train[b],pred,average="macro"),
+                                "roc_auc":roc_auc_score(y_train[b],proba[:,1] if len(classes)==2 else proba, multi_class="ovr",average="weighted")})
+        self.fold_scores_ = pd.DataFrame(fold_scores, index=range(1,len(splitter)+1)).rename_axis("fold")
+        if progress:
+            progress(.78, "Fitting final classifier")
         pipeline.fit(X_train, y_train)
-        prediction = pipeline.predict(X_test)
-        probabilities = pipeline.predict_proba(X_test)
+        self.has_holdout_ = bool(len(test))
+        if self.has_holdout_:
+            prediction = pipeline.predict(X_test)
+            probabilities = pipeline.predict_proba(X_test)
+        else:
+            X_test, y_test, names_test = X_train, y_train, self.obs_names[train]
+            prediction, probabilities = cv_prediction, cv_probabilities
         classes = np.asarray(pipeline.classes_)
         training_probabilities = pipeline.predict_proba(X_train)
         train_indicator = self._class_indicator(y_train, classes)
@@ -253,14 +296,11 @@ class SupervisedAnalyzer:
         self.result_ = {
             "model": model,
             "smote": bool(smote),
+            "evaluation_source": "holdout" if self.has_holdout_ else "out_of_fold",
             "test_metrics": metrics,
             "cv_metrics": {
-                key.replace("test_", ""): {
-                    "mean": float(np.nanmean(value)),
-                    "std": float(np.nanstd(value)),
-                }
-                for key, value in cv_result.items()
-                if key.startswith("test_")
+                key: {"mean": float(values.mean()), "std": float(values.std(ddof=0))}
+                for key, values in self.fold_scores_.items()
             },
             "model_qc": {
                 # Classification analogues calculated in one-hot probability
@@ -347,34 +387,69 @@ class SupervisedAnalyzer:
         self._require_fitted()
         return self.calibration_
 
+    def _latent_input(self, values):
+        for name, step in self.model_.named_steps.items():
+            if name not in {"model", "smote"}:
+                values = step.transform(values)
+        return values
+
     def latent_scores(self):
         """Calculate LDA or PLS-DA coordinates for all labelled observations."""
         self._require_fitted()
         canonical = str(self.model_name_).lower()
         if canonical not in {"lda", "plsda", "pls-da"}:
             raise ValueError("latent scores are only available for LDA and PLS-DA")
-        values = self.X
-        for name, step in self.model_.named_steps.items():
-            if name in {"model", "smote"}:
-                continue
-            values = step.transform(values)
         estimator = self.model_.named_steps["model"]
-        scores = np.asarray(estimator.transform(values), dtype=float)
+        scores = np.asarray(estimator.transform(self._latent_input(self.X)), dtype=float)
         return scores[:, None] if scores.ndim == 1 else scores
 
     def store_latent_scores(self, key=None):
-        """Write LDA/PLS-DA coordinates to AnnData ``obs`` and ``obsm``."""
+        """Save the fitted latent projection and component statistics to AnnData."""
+        from .linear import lda_eigenvalues, store_linear_result
+
         scores = self.latent_scores()
+        width = scores.shape[1]
+        if not width:
+            return None, []
         prefix = "LDA" if str(self.model_name_).lower() == "lda" else "PLSDA"
         obsm_key = key or f"X_{prefix.lower()}"
-        plot_width = max(2, scores.shape[1])
+        estimator = self.model_.named_steps["model"]
+        sampler = self.model_.named_steps.get("smote")
+        n_fit = len(self.y_train_) + (sum(sampler.sampling_strategy_.values()) if sampler is not None else 0)
+        details = dict(label_key=self.label_key, classes=list(map(str, self.classes_)),
+                       n_training_cells=len(self.y_train_), n_fit_cells=int(n_fit),
+                       groups=self.training_config_["group_key"] or "", smote=sampler is not None)
+        if prefix == "LDA":
+            loadings = estimator.scalings_[:, :width]
+            fit_values = None
+            if estimator.solver == "eigen":
+                fit_values = self._latent_input(self.X_train_)
+                if sampler is not None:
+                    fit_values, _ = clone(sampler).fit_resample(fit_values, self.y_train_)
+            eig = lda_eigenvalues(estimator, loadings, n_fit, fit_values)
+            ratio = estimator.explained_variance_ratio_[:width]
+            basis, method = "discriminant", "LDA"
+            details["solver"] = estimator.solver
+        else:
+            pls = estimator.model_
+            loadings = pls.x_loadings_
+            # In PLS regression deflation the fitted X score columns are orthogonal.
+            eig = np.var(pls.x_scores_, axis=0, ddof=1)
+            ratio = eig / eig.sum() if eig.sum() else np.full(width, np.nan)
+            basis, method = "x_score_covariance", "PLS-DA"
+            details.update(y_loadings=pls.y_loadings_,
+                           extra_matrices={"weights": pls.x_weights_, "rotations": pls.x_rotations_})
+        store_linear_result(self.data, obsm_key, self.feature_positions, loadings, method=method,
+                            eigenvalues=eig, eigenvalue_ratio=ratio, eigenvalue_basis=basis,
+                            source_layer=self.input_layer, **details)
+        plot_width = max(2, width)
         stored = np.full((self.data.n_obs, plot_width), np.nan, dtype=float)
-        stored[self.valid_mask, : scores.shape[1]] = scores
-        if scores.shape[1] == 1:
+        stored[self.valid_mask, :width] = scores
+        if width == 1:
             stored[self.valid_mask, 1] = 0.0
         self.data.obsm[obsm_key] = stored
         obs_columns = []
-        for index in range(scores.shape[1]):
+        for index in range(width):
             column = f"{prefix}{index + 1}"
             values = np.full(self.data.n_obs, np.nan, dtype=float)
             values[self.valid_mask] = scores[:, index]
@@ -384,8 +459,9 @@ class SupervisedAnalyzer:
             "method": prefix,
             "label_key": self.label_key,
             "obs_columns": obs_columns,
-            "n_components": int(scores.shape[1]),
+            "n_components": width,
         }
+        self.latent_key_ = obsm_key
         return obsm_key, obs_columns
 
     def plot_roc(self, output_file):
@@ -447,7 +523,7 @@ class SupervisedAnalyzer:
             transformed_background = step.transform(transformed_background)
             transformed_samples = step.transform(transformed_samples)
 
-        if isinstance(estimator, RandomForestClassifier):
+        if isinstance(estimator, (RandomForestClassifier, ExtraTreesClassifier)):
             explainer = shap.TreeExplainer(
                 estimator,
                 transformed_background,
@@ -469,7 +545,8 @@ class SupervisedAnalyzer:
                 output_names=self.classes_.astype(str).tolist(),
                 seed=seed,
             )
-            explanation = explainer(samples)
+            p = samples.shape[1]
+            explanation = explainer(samples, max_evals=2**p if p <= 10 else max(500, 2*p+1))
         self.shap_explanation_ = explanation
         self.shap_obs_names_ = self.test_obs_names_[sample_index]
         return explanation
@@ -488,7 +565,7 @@ class SupervisedAnalyzer:
 
     def shap_figure(self, *, plot_type="beeswarm", class_index=None, max_display=20,
                     feature=None, color_feature=None, width=9, height=6,
-                    point_size=16, alpha=.8, cmap="coolwarm", font_size=10):
+                    point_size=16, alpha=.8, cmap="coolwarm", font_size=10, sample=0):
         """Draw a native SHAP bar, beeswarm or dependence plot from cached values."""
         import matplotlib as mpl
         import matplotlib.pyplot as plt
@@ -505,15 +582,32 @@ class SupervisedAnalyzer:
             fig, ax = plt.subplots(figsize=(width, height))
             try:
                 if plot_type == "bar":
-                    shap.plots.bar(explanation, max_display=max_display, ax=ax, show=False, show_data=False)
+                    top = np.argsort(np.abs(explanation.values).mean(axis=0))[::-1][:max_display]
+                    shap.plots.bar(explanation[:, top], max_display=max_display, ax=ax, show=False, show_data=False)
                 elif plot_type == "beeswarm":
                     shap.plots.beeswarm(explanation, max_display=max_display, ax=ax, plot_size=None,
-                                       s=point_size, alpha=alpha, color=mpl.colormaps[cmap], show=False)
+                                       s=point_size, alpha=alpha, color=mpl.colormaps[cmap], group_remaining_features=False, show=False)
                 elif plot_type == "dependence":
                     feature_index = self.feature_names.index(str(feature)) if feature is not None else int(np.argmax(np.mean(np.abs(explanation.values), axis=0)))
                     color_index = self.feature_names.index(str(color_feature)) if color_feature is not None else feature_index
-                    shap.plots.scatter(explanation[:, feature_index], color=explanation[:, color_index],
-                                       dot_size=point_size, alpha=alpha, cmap=mpl.colormaps[cmap], ax=ax, show=False)
+                    image = ax.scatter(explanation.data[:, feature_index], explanation.values[:, feature_index],
+                                       c=explanation.data[:, color_index], s=point_size, alpha=alpha, cmap=cmap)
+                    fig.colorbar(image, ax=ax, label=self.feature_names[color_index])
+                    ax.set(xlabel=self.feature_names[feature_index], ylabel="SHAP")
+                elif plot_type == "waterfall":
+                    shap.plots.waterfall(explanation[int(sample)], max_display=max_display, show=False)
+                    fig.set_size_inches(width, height)
+                    ax.set_title(str(self.shap_obs_names_[sample]))
+                elif plot_type == "heatmap":
+                    ranked = np.argsort(np.abs(explanation.values).mean(axis=0))[::-1][:max_display]
+                    values = explanation.values[:, ranked].T
+                    limit = float(np.abs(values).max()) or 1.
+                    image = ax.imshow(values, cmap=cmap, vmin=-limit, vmax=limit, aspect="auto", interpolation="nearest")
+                    ax.set_yticks(np.arange(len(ranked)), np.asarray(self.feature_names)[ranked])
+                    ticks = np.unique(np.linspace(0, values.shape[1]-1, min(10, values.shape[1]), dtype=int))
+                    ax.set_xticks(ticks, self.shap_obs_names_[ticks], rotation=60, ha="right")
+                    ax.set_xlabel("Cell")
+                    fig.colorbar(image, ax=ax, label="SHAP")
                 else:
                     raise ValueError("plot_type must be bar, beeswarm or dependence")
                 from scMM.plot.ticks import tidy_numeric_ticks

@@ -12,7 +12,7 @@ ROOT_FILES = [".gitignore", "pyproject.toml", "MANIFEST.in", "environment.yml", 
               "INSTALL_SCMM_GUI.md", "WINDOWS_SETUP_AND_USAGE_BILINGUAL.md", "ANNOTATION_GUIDE.md",
               "LIPID_NOMENCLATURE.md", "RELEASE_NOTES_0.3.0-fix.md", "UPGRADE_TO_0.3.0-fix.md",
               "setup_scmm.cmd", "setup_scmm.ps1", "setup_thermo_raw.ps1", "start_scmm.cmd", "start_scmm.ps1",
-              "install_with_python.cmd", "install_with_python.ps1", "docs/languages.md"]
+              "install_with_python.cmd", "install_with_python.ps1", "docs/languages.md", "docs/plugins.md"]
 
 
 def release_files():

@@ -72,3 +72,23 @@ def test_reference_mz_requires_a_feature_inside_ppm_tolerance():
             ppm_tolerance=10,
             show_progress=False,
         )
+
+
+def test_feature_diagnostics_use_the_same_apex_and_snr_as_extraction():
+    frames = _synthetic_frames()
+    frames.iat[22, 2] = 42.0
+    options = dict(baseline_window=11, noise_window=15, cell_signal_threshold=2,
+                   feature_snr_threshold=5, feature_block_size=2, show_progress=False)
+    standard = find_cell_peaks(frames, 100.0, **options)
+    diagnostics = find_cell_peaks(frames, 100.0, return_full_baseline=True,
+                                  return_feature_diagnostics=True, **options)
+
+    pd.testing.assert_frame_equal(standard["cell_df"], diagnostics["cell_df"])
+    assert diagnostics["feature_apex_frames"][:, 2].tolist() == [22, 61]
+    assert diagnostics["feature_apex_frames"].shape == (2, frames.shape[1])
+    assert diagnostics["feature_noise"].shape == frames.shape
+    retained = np.flatnonzero(diagnostics["kept_columns"])
+    apices = diagnostics["feature_apex_frames"][:, retained]
+    signal = frames.to_numpy(dtype=np.float32) - diagnostics["baseline"]
+    snr = np.maximum(signal[apices, retained], 0) / diagnostics["feature_noise"][apices, retained]
+    np.testing.assert_allclose(snr, standard["feature_snr"], rtol=1e-6)

@@ -48,13 +48,45 @@ function Find-Conda {
         "$env:USERPROFILE\miniconda3\Scripts\conda.exe",
         "$env:USERPROFILE\anaconda3\Scripts\conda.exe",
         "$env:LOCALAPPDATA\SCMM\Miniconda3\Scripts\conda.exe",
-        'C:\ProgramData\Miniconda3\Scripts\conda.exe')
+        'C:\ProgramData\Miniconda3\Scripts\conda.exe',
+        'C:\ProgramData\Anaconda3\Scripts\conda.exe')
     foreach ($drive in Get-PSDrive -PSProvider FileSystem) {
         $paths += Join-Path $drive.Root 'Miniconda3\Scripts\conda.exe'
     }
     foreach ($path in $paths) {
         if ($path -and (Test-Path -LiteralPath $path)) { return $path }
     }
+}
+
+function Install-Miniconda {
+    $runtimeRoot = Join-Path $env:LOCALAPPDATA 'SCMM\Miniconda3'
+    $condaPath = Join-Path $runtimeRoot 'Scripts\conda.exe'
+    if (Test-Path -LiteralPath $condaPath) { return $condaPath }
+    $cache = Join-Path $env:LOCALAPPDATA 'SCMM\Downloads'
+    $installer = Join-Path $cache 'Miniconda3-latest-Windows-x86_64.exe'
+    New-Item -ItemType Directory -Path $cache -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $installer)) {
+        Write-Host '[SCMM] Conda was not found. Downloading official Miniconda...' -ForegroundColor Cyan
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $download = "$installer.download"
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://repo.anaconda.com/miniconda/Miniconda3-latest-Windows-x86_64.exe' -OutFile $download
+        Move-Item -LiteralPath $download -Destination $installer -Force
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $installer
+    if ($signature.Status -ne 'Valid') {
+        Remove-Item -LiteralPath $installer
+        throw 'Miniconda installer signature verification failed. Run setup_scmm.cmd again to download a fresh copy.'
+    }
+    Write-Host "[SCMM] Miniconda will be installed for the current user in $runtimeRoot"
+    Write-Host 'Miniconda license and terms: https://www.anaconda.com/legal'
+    $consent = Read-Host 'Accept the Miniconda license and terms and continue installation? [y/N]'
+    if ($consent -notmatch '^[Yy]$') { throw 'Miniconda installation was declined. To use an existing Python 3.11, run setup_scmm.cmd --python "C:\Python311\python.exe".' }
+    Write-Host '[SCMM] Installing Miniconda. Please wait...' -ForegroundColor Cyan
+    $process = Start-Process -FilePath $installer -Wait -PassThru -WindowStyle Hidden -ArgumentList "/InstallationType=JustMe /RegisterPython=0 /AddToPath=0 /S /D=$runtimeRoot"
+    if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $condaPath)) {
+        throw "Miniconda installation failed (exit $($process.ExitCode)). Check the permissions for $runtimeRoot, or install Miniconda manually and rerun setup_scmm.cmd."
+    }
+    return $condaPath
 }
 
 function Find-Python {
@@ -86,17 +118,14 @@ $python = @((Join-Path $prefix 'python.exe'), (Join-Path $prefix 'Scripts\python
 if (-not $python) {
     if ($checkOnly -or $rawOnly) { throw "The environment is missing: $prefix. Run setup_scmm.cmd first." }
     if (Test-Path -LiteralPath $prefix) { throw "The existing directory has no usable Python: $prefix. Rename it as a backup before creating a new environment." }
-    $conda = if ($env:SCMM_SETUP_PYTHON) { $null } else { Find-Conda }
-    $basePython = if (-not $conda) { Find-Python } else { $null }
-    if (-not $conda -and -not $basePython) {
-        Write-Host '[SCMM] Install 64-bit Python 3.11 or Miniconda, then run setup_scmm.cmd again.' -ForegroundColor Yellow
-        Write-Host 'Python: https://www.python.org/downloads/windows/'
-        Write-Host 'Miniconda: https://docs.conda.io/projects/miniconda/en/latest/'
-        Write-Host 'If Miniconda requests acceptance of Anaconda channel terms, open Miniconda Prompt and run:'
-        foreach ($channel in @('main', 'r', 'msys2')) {
-            Write-Host "conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/$channel"
-        }
-        throw 'Python/Conda is unavailable. Complete the installation above, reopen the terminal and retry.'
+    $conda = $null
+    $basePython = $null
+    if ($env:SCMM_SETUP_PYTHON) {
+        $basePython = Find-Python
+        if (-not $basePython) { throw 'The requested Python is unavailable. Specify a 64-bit Python 3.11 executable with --python.' }
+    } else {
+        $conda = Find-Conda
+        if (-not $conda) { $conda = Install-Miniconda }
     }
     Write-Host "[SCMM] Creating environment: $prefix" -ForegroundColor Cyan
     if ($conda) {
@@ -156,7 +185,7 @@ if (-not $rawReady) {
 }
 if (-not $rawOnly -and $missing.Count -gt 0) {
     Write-Host "[SCMM] Installing missing packages: $($missing -join ', ')" -ForegroundColor Cyan
-    & $python -m pip install --only-binary=:all: --no-binary=matplotlib-venn,upsetplot @missing
+    & $python -m pip install --only-binary=:all: --no-binary=matplotlib-venn,upsetplot,dynamicTreeCut @missing
     if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed (exit $LASTEXITCODE). The pip error is shown above." }
 }
 if (-not $rawOnly -and (-not $packages.scmm -or $packages.scmm_version -ne $packages.project_version)) {

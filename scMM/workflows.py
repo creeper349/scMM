@@ -66,6 +66,8 @@ class ProcessingConfig:
     rt_range: tuple[float, float] | None = None
     frame_range: tuple[int, int] | None = None
     file_ranges: dict | None = None
+    mass_axis: tuple | None = None
+    lockmass: dict | None = None
 
 
 def run_processing(
@@ -126,6 +128,10 @@ def run_processing(
             0.05 + 0.8 * value, message
         ),
     }
+    if config.mass_axis is not None:
+        kwargs["mass_axis"] = config.mass_axis
+    if config.lockmass is not None:
+        kwargs["lockmass"] = config.lockmass
     if source is None or (source.is_dir() and source.suffix.lower() != ".raw"):
         data = CyESIData.load_from_directory(
             inputs,

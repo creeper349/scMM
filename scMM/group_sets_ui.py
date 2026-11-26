@@ -9,7 +9,7 @@ from scMM.analysis.group_sets import feature_membership, compound_records, annot
 from scMM.plot.group_sets import group_set_figure
 
 
-def _figure_export(st, builder, key, *, context=(), description=""):
+def _figure_export(st, builder, key, *, default_title, context=(), description=""):
     from scMM.webapp import _save_image, _image_filename
     if not st.button("图片设置与导出", key=f"{key}_export"):
         return
@@ -18,6 +18,7 @@ def _figure_export(st, builder, key, *, context=(), description=""):
     def show():
         controls, preview = st.columns([1, 1.2])
         with controls:
+            title = st.text_input("标题", default_title, key=f"{key}_title")
             a, b = st.columns(2)
             fmt = a.selectbox("格式", ["svg", "png"], key=f"{key}_format")
             width = a.number_input("宽度（inch）", 3., 30., 9., key=f"{key}_width")
@@ -30,9 +31,10 @@ def _figure_export(st, builder, key, *, context=(), description=""):
             dpi = b.number_input("DPI", 72, 1200, 300, key=f"{key}_dpi")
             parameters = dict(width=width, height=height, font_size=size, font_family=family, cmap=cmap,
                               alpha=alpha, line_width=line)
-            signature = repr((parameters, dpi, fmt, context))
+            signature = repr((parameters, title, dpi, fmt, context))
             if st.button("预览", key=f"{key}_preview"):
                 figure = builder(**parameters)
+                figure.suptitle(title, fontfamily=family, fontsize=size + 2)
                 with mpl.rc_context({"svg.fonttype": "none"}):
                     png, payload = io.BytesIO(), io.BytesIO()
                     figure.savefig(png, format="png", dpi=dpi, bbox_inches="tight")
@@ -135,7 +137,8 @@ def render_group_sets(st, data, *, key, annotation=None, composition=False):
     else:
         builder = lambda **params: group_set_figure(membership, kind=kind, top=top, **params)
         st.pyplot(builder(), use_container_width=True)
-        _figure_export(st, builder, f"{key}_{kind}", context=(result["generation"], top), description=f"{group_key}_{mode}_{'-'.join(selected)}")
+        _figure_export(st, builder, f"{key}_{kind}", default_title="Venn diagram" if kind == "Venn" else "UpSet plot",
+                       context=(result["generation"], top), description=f"{group_key}_{mode}_{'-'.join(selected)}")
         st.dataframe(pd.DataFrame({"组别": membership.columns, "集合大小": membership.sum().to_numpy()}), hide_index=True)
         st.download_button("下载集合成员 CSV", membership.to_csv().encode("utf-8-sig"), f"SCMM_{key}_membership.csv", key=f"{key}_members_csv")
         st.dataframe(intersection_counts(membership).head(top), hide_index=True, use_container_width=True)
@@ -143,7 +146,8 @@ def render_group_sets(st, data, *, key, annotation=None, composition=False):
         percent = st.checkbox("物质种类组成显示百分比", True, key=f"{key}_percent")
         builder = lambda **params: group_set_figure(membership, kind="composition", composition=counts, percentages=percent, **params)
         st.pyplot(builder(), use_container_width=True)
-        _figure_export(st, builder, f"{key}_composition", context=(result["generation"], percent), description=f"{group_key}_{'-'.join(selected)}")
+        _figure_export(st, builder, f"{key}_composition", default_title="Compound class composition",
+                       context=(result["generation"], percent), description=f"{group_key}_{'-'.join(selected)}")
         st.dataframe(counts, use_container_width=True)
         st.download_button("下载分组物质类别 CSV", counts.to_csv().encode("utf-8-sig"), f"SCMM_{key}_categories.csv", key=f"{key}_categories_csv")
         st.caption("每组按物质名称去重，同一物质的不同类别归属分别计数。")
