@@ -35,13 +35,14 @@ def _var_mapping_editor(st, fields, *, key, defaults, prefix=""):
         return {}
 
 
-def _number(st, name, key, default, minimum, maximum, *, step=None, format=None):
+def _number(st, name, key, default, minimum, maximum, *, step=None, format=None, widget_key=None):
     from scMM.webapp import _parameter
     import streamlit
     value, help_text = _parameter(f"annotation.{key}", default)
     value = default if value is None else value
-    kwargs = dict(min_value=minimum, max_value=maximum, value=value, key=f"ann_{key}", help=help_text)
-    if f"ann_{key}" in streamlit.session_state:
+    widget_key = widget_key or f"ann_{key}"
+    kwargs = dict(min_value=minimum, max_value=maximum, value=value, key=widget_key, help=help_text)
+    if widget_key in streamlit.session_state:
         kwargs.pop("value")
     if step is not None:
         kwargs["step"] = step
@@ -403,6 +404,7 @@ def render_annotation_page():
     from scMM.i18n import localize
     st = localize(streamlit)
     from scMM.webapp import _execute, _terminal, _parameter
+    from scMM.analysis.isotope_deconvolution import deconvolve_isotopes
     st.header("物质注释")
     data = st.session_state.data
     if data is None:
@@ -438,6 +440,24 @@ def render_annotation_page():
             if "feature_keep_annotation_isotope" in data.var:
                 data.var.loc[restored, "feature_keep_annotation_isotope"] = np.uint8(1)
             st.success("已恢复，点击刷新更新匹配。")
+        st.markdown("#### 重叠同位素解卷积")
+        st.caption("用已确认的同位素比例估计碳数，按当前同位素标记校正双键系列中的候选重叠峰。计算使用原始强度，结果可在左侧切换数据层。")
+        a, b = st.columns(2)
+        acquired = data.uns.get("processing", {}).get("resolution", 35000.)
+        resolution = _number(a, "重叠校正分辨率（m/z 200）", "isotope_deconv_resolution",
+                             float(acquired), 100., 10_000_000., step=500.,
+                             widget_key=f"ann_isotope_deconv_resolution_{id(data)}")
+        layer_name = b.text_input("解卷积输出层名称", value="isotope_deconvolved", key="ann_deconv_layer").strip()
+        if st.button("解卷积并写入新层", disabled="annotation_deisotope_params" not in data.uns or not layer_name,
+                     key="ann_deconvolve"):
+            _execute(st, _terminal(st), "重叠同位素解卷积",
+                     lambda progress: deconvolve_isotopes(data, resolution=resolution, layer_key=layer_name, progress=progress))
+        report = data.uns.get("annotation_isotope_deconvolution")
+        if report:
+            st.caption(f"输出层 {report['layer']} · 合并 {report['merged_children']} 个已识别同位素 · "
+                       f"校正 {report['overlap_count']} 个候选重叠 · 跳过 {report['ambiguous_orders']} 个歧义位置")
+            if not report["overlaps"].empty:
+                st.dataframe(report["overlaps"], hide_index=True, width="stretch")
         plugin_ui.sections(st, "annotation", "isotopes")
     with tabs[1]:
         st.caption("可一次选择或上传多个 CSV/TSV/SDF/JSON 数据库，合并参与匹配。多个本机路径每行一个。")

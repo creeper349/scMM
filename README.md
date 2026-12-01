@@ -54,7 +54,11 @@ See the [Windows installation guide](INSTALL_SCMM_GUI.md) and the [bilingual set
 
 “参数比较与建议”可在相同细胞上逐个试验聚类数、图分辨率或邻居数，以及 DBSCAN 的 `eps` 或 `min_samples`。例如，可固定邻居数，比较多个 Leiden 分辨率，再按最低细胞覆盖率与优先指标选值。页面显示与当前参数的差值和各指标的变化曲线。可将比较表下载为 CSV，也可把任一候选的细胞标签写入新的 `obs` 列。
 
-数据导入时可上传叠加质谱或 m/z 清单作为质量轴。使用 CSV、TSV 或 TXT，叠加谱包含 m/z 与强度两列，m/z 清单每行一个值。各原始文件仍按其 MS1 帧提取细胞。完成提峰后，可在“下载提峰结果”中下载叠加谱和候选或最终保留的 m/z 清单。
+数据导入默认使用「先叠总谱，再找细胞」流程。展开「编辑处理流程」可切换模板、添加节点和连线。「先找细胞，再叠细胞谱」先用参考离子的 EIC 定位细胞，再在通过参考判定的细胞帧上寻峰。「逐文件寻峰，取候选 m/z 并集」先独立寻峰，再按 ppm 合并质量轴并用这条轴对各文件定量。需要让每个文件沿用各自的候选质量轴时，使用「逐文件寻峰与定量，再合并结果」。
+
+在画布上添加「导入叠加谱」并连接「提取候选 m/z」，或添加「导入 m/z 清单」并直接连接「提取 EIC」的目标 m/z 输入。选中导入节点可上传 CSV、TSV 或 TXT；叠加谱应有 m/z 和强度两列，清单每行一个 m/z。完成提峰后，可以下载各叠加谱、候选或最终特征清单，以及流程生成的候选 m/z 并集。
+
+点击流程图上的节点，在下方修改该节点的参数。参考离子 EIC 和特征 EIC 可以分别选择窗口提取、质心匹配或 Profile 线性插值。「保存流程」将节点、连线、布局和各节点的参数保存为 `.scmm-workflow.json`，「保存参数」将各节点参数单独保存为 `.scmm-params.json`。通过「加载配置」可直接打开两种文件。换批次时在数据导入页选择质谱文件，并为导入节点选择相应的谱图或清单。H5AD 的 `uns["processing_workflow"]` 保留本次流程和生效参数。
 
 可在左侧“导入插件”加载可信 ZIP 插件包。Palantir 作为独立插件提供，导入后出现在“降维、聚类与轨迹”中。插件扩展入口和示例见 [SCMM 插件指南](docs/plugins.md)。
 
@@ -73,11 +77,12 @@ See the [Windows installation guide](INSTALL_SCMM_GUI.md) and the [bilingual set
 ### Import MS data and detect cells
 
 - Read **mzML**, **mzXML**, or **Thermo RAW**, or reopen a processed **H5AD** dataset.
-- Process a single file or a directory of files. Choose a shared m/z axis across files, or extract each file independently and merge features within a ppm tolerance.
+- Process a single file or a batch using the workflow canvas. Sum spectra across files before peak picking, merge candidate lists into one axis before quantification, or quantify each file on its own axis and merge the results. The cell-first template derives candidate peaks from confirmed cell frames and uses the full eligible frame range to estimate background noise.
+- Use **Save workflow** to save the graph and settings as JSON, or **Save parameters** to save settings for application to an existing graph. Open either file with **Load configuration**. Select the current batch and any external spectrum or m/z list after loading.
 - Set the m/z range, instrument resolution, resampling density, reference ions, baseline windows, and signal thresholds.
-- Combine several reference ions by union or intersection. Reference-ion matching uses the specified ppm tolerance.
-- For per-frame internal calibration, enable **lock mass correction** under the mass-axis settings and enter the theoretical m/z of stable background ions. The default search half-width is 20 ppm. Common locks apply to every scan polarity, and positive/negative lists apply to their corresponding MS1 scans. The median of agreeing lock shifts corrects both spectrum summing and frame alignment. Frames with insufficient or conflicting locks retain their acquired mass axis. The preview page shows per-file coverage, hit rates and drift, saved in `uns["lockmass"]`.
-- Preserve `source_file` and the original zero-based `frame_id` for each cell. MS1 frames supply the cell-by-feature matrix.
+- Combine several reference ions by union or intersection. Reference-ion matching uses the specified ppm tolerance. A confirming reference peak must pass both the baseline ratio and the reference SNR threshold. The reference threshold follows the feature SNR threshold unless set separately. The reference noise floor is used for zero baselines and unavailable reference noise estimates. Review low-confidence candidates in the EIC and manage their inclusion using the `cell_keep_reference_snr` label.
+- For per-frame internal calibration, enable **lock mass correction** on the **Eligible MS frames** node and enter the theoretical m/z of stable background ions. The default search half-width is 20 ppm. Common locks apply to every scan polarity, and positive/negative lists apply to their corresponding MS1 scans. The median of agreeing lock shifts corrects both spectrum summing and frame alignment. Frames with insufficient or conflicting locks retain their acquired mass axis. The preview page shows per-file coverage, hit rates and drift, saved in `uns["lockmass"]`.
+- Preserve `source_file` and the original zero-based `frame_id` for each cell. MS1 supplies the cell-by-feature matrix by default. Clear **Exclude MS2 scans** to include MS2 in spectrum summing and cell extraction. The resulting `obs["ms_level"]` records the original scan level.
 
 ### Inspect signals and perform quality control
 
@@ -88,6 +93,8 @@ The **TIC / EIC** and **Cell extraction preview** tabs automatically show up to 
 Open **Lock Mass QC** on the preview page after extraction with lock mass enabled. The tab shows calibration coverage for each file, the selected file's drift and applied shift, and the distribution of errors before and after correction for matched lock ions in the same calibrated frames. Expand **Calibration details** for lock-ion hit counts and rates. All plots use the saved H5AD records and can be exported as SVG or PNG.
 
 Quality control includes detected-feature counts, original total intensities, per-file distributions, and pseudobulk comparisons. Cell and feature filters use reversible keep flags, with `1` for retained and `0` for ignored. Two-dimensional gating supports embedding coordinates, numeric cell metadata, feature intensities, and density colouring.
+
+Set the X and Y gate axes independently to linear or logarithmic scale. Apply an inclusive value range to a numeric `obs` field or an intensity feature to create an enabled, reversible cell filter. Under **Feature engineering**, choose inputs, enter a formula such as `v1/v2 * sqrt(v3)`, and save the result to `obs`. Undefined values are stored as missing. For supervised learning, select a subset of spectral features and optionally add numeric or categorical `obs` fields. Prediction data must contain the selected `obs` fields.
 
 ![Quality-control distributions](docs/images/quality-control.png)
 
@@ -115,6 +122,7 @@ Pseudotime values are stored in `obs`; diffusion components are stored in `obsm[
 ### Identify and annotate compounds
 
 - Run the built-in deisotope procedure with configurable isotope spacing, abundance, ppm tolerance, and regression criteria.
+- In **Isotope identification**, deconvolve unresolved carbon-isotope overlap in double-bond series and merge the measured isotopic signal into its source feature. The correction uses the original intensity data and the selected resolving power. It writes a separate layer and reports the candidate pairs and cells limited by the observed intensity.
 - Match multiple MS1 databases and MS/MS libraries, with acquisition polarity and adduct selection.
 - Collect precursor-matched MS2 scans from multiple DDA or PRM acquisitions in RAW, mzML, or mzXML format.
 - Review candidate names, formulas, theoretical and observed m/z, ppm errors, isotope similarity, MS/MS similarity, and matched fragments in a dynamically loaded table.

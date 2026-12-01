@@ -49,7 +49,7 @@ def render_quality_report(data, output_file):
     ]
 
     with PdfPages(target) as pdf:
-        fig = Figure(figsize=(11, 4))
+        fig = Figure(figsize=(11, 4), layout="constrained")
         axes = fig.subplots(1, 2)
         for source, group in cell.groupby("source_file", observed=True):
             axes[0].hist(group["total_intensity"], bins=40, alpha=0.5, label=source)
@@ -59,8 +59,10 @@ def render_quality_report(data, output_file):
         for ax in axes:
             ax.set_ylabel("Cells")
             ax.legend(fontsize=8)
+        if "reference_status" in cell:
+            confirmed = int(cell["reference_status"].eq("confirmed").sum())
+            fig.suptitle(f"Reference QC · {confirmed:,} confirmed · {len(cell) - confirmed:,} low-confidence candidates")
         tidy_numeric_ticks(fig)
-        fig.tight_layout()
         pdf.savefig(fig)
         fig.clear()
 

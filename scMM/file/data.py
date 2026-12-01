@@ -16,7 +16,7 @@ from .io import (load_single_file,
                  align_frame)
 from .acquisition import resolve_ms_files
 from .trim import ranges_for_file
-from .mass_axis import resolve_mass_axis
+from .mass_axis import cluster_mass_axes, resolve_mass_axis
 from .eic import extraction_preview, select_preview_features
 from .lockmass import LockMassConfig, correction_factors, fit_lockmass, lockmass_metadata
 from ..util.peak import filter_spectrum, find_cell_peaks
@@ -111,6 +111,15 @@ def _release_memory_to_os() -> None:
         pass
 
 
+def _merged_reference_qc(first, obs):
+    if "cell_keep_reference_snr" not in obs:
+        return {}
+    processing = first.uns.get("processing", {})
+    settings = {key: processing[key] for key in ("reference_mode", "reference_snr_threshold", "reference_noise_floor")
+                if key in processing}
+    return dict(settings, n_reference_confirmed=int(obs["cell_keep_reference_snr"].sum()))
+
+
 def _validate_float_dtype(dtype):
     dtype = np.dtype(dtype)
     if dtype.kind != "f":
@@ -200,8 +209,8 @@ class CyESIData(AnnData):
         self.uns["active_layer"] = str(name)
         return self
 
-    def _store_processed_layer(self, matrix, name, operation, params):
-        source = str(self.uns["active_layer"])
+    def _store_processed_layer(self, matrix, name, operation, params, *, source_layer=None, activate=True):
+        source = str(self.uns["active_layer"]) if source_layer is None else str(source_layer)
         destination = self._available_layer_name(name)
         self.layers[destination] = matrix
         self.uns.setdefault("matrix_layers", {})[destination] = {
@@ -209,7 +218,8 @@ class CyESIData(AnnData):
             "source": source,
             "params": dict(params),
         }
-        self.set_active_layer(destination)
+        if activate:
+            self.set_active_layer(destination)
         return destination
 
     def cell_filter_columns(self):
@@ -438,6 +448,8 @@ class CyESIData(AnnData):
         preview_rt=None,
         preview_tic=None,
         shared_preview=False,
+        extraction_result=None,
+        reference_trace=None,
         debug_hook=None,
         progress_callback=None,
         **preprocess_kwargs,
@@ -445,15 +457,17 @@ class CyESIData(AnnData):
         debug_full_baseline = bool(
             preprocess_kwargs.pop("debug_full_baseline", False)
         )
-        result = find_cell_peaks(
-            frame_data,
-            reference_mz,
-            reference_mode=reference_mode,
-            dtype=dtype,
-            return_full_baseline=debug_hook is not None and debug_full_baseline,
-            progress_callback=progress_callback,
-            **preprocess_kwargs,
-        )
+        result = extraction_result
+        if result is None:
+            result = find_cell_peaks(
+                frame_data,
+                reference_mz,
+                reference_mode=reference_mode,
+                dtype=dtype,
+                return_full_baseline=debug_hook is not None and debug_full_baseline,
+                progress_callback=progress_callback,
+                **preprocess_kwargs,
+            )
         if debug_hook is not None:
             debug_hook(
                 "find_cells",
@@ -462,6 +476,7 @@ class CyESIData(AnnData):
                     "baseline": result["baseline"],
                     "cell_mask": result["cell_mask"],
                     "cell_idx": result["peak_frames"],
+                    "cell_confirmed": result["reference_confirmed"],
                     "reference_mz": result["reference_mz_matched"],
                     "frame_obs": frame_obs,
                 },
@@ -473,6 +488,9 @@ class CyESIData(AnnData):
             [f"{Path(source_file).stem}__cell_{i:07d}" for i in range(len(obs))],
             name="cell_id",
         )
+        confirmed = result["reference_confirmed"]
+        obs["cell_keep_reference_snr"] = confirmed.astype(np.uint8)
+        obs["reference_status"] = pd.Categorical(np.where(confirmed, "confirmed", "reference_peak_failed_qc"))
 
         for i, matched_mz in enumerate(result["reference_mz_matched"]):
             label = f"{float(matched_mz):.6f}".rstrip("0").rstrip(".")
@@ -482,6 +500,11 @@ class CyESIData(AnnData):
             obs[f"reference_ratio_{label}"] = result["reference_ratio"][
                 peak_frames, i
             ]
+            ref_peaks = result["reference_apex_frames"][:, i]
+            obs[f"reference_peak_frame_id_{label}"] = frame_obs["frame_id"].to_numpy()[ref_peaks]
+            obs[f"reference_peak_intensity_{label}"] = result["reference_signal"][ref_peaks, i]
+            obs[f"reference_peak_ratio_{label}"] = result["reference_ratio"][ref_peaks, i]
+            obs[f"reference_peak_snr_{label}"] = result["reference_peak_snr"][:, i]
 
         cell_df = result["cell_df"].copy()
         cell_df.index = obs.index
@@ -501,6 +524,9 @@ class CyESIData(AnnData):
             "reference_mz_matched": result["reference_mz_matched"].astype(float).tolist(),
             "reference_ppm_error": result["reference_ppm_error"].astype(float).tolist(),
             "reference_mode": reference_mode,
+            "reference_snr_threshold": result["reference_snr_threshold"],
+            "reference_noise_floor": result["reference_noise_floor"],
+            "n_reference_confirmed": int(confirmed.sum()),
             "n_frames": int(len(frame_data)),
             "n_cells": int(len(cell_df)),
         }
@@ -514,7 +540,8 @@ class CyESIData(AnnData):
         }
         if preview_rt is not None:
             preview = extraction_preview(frame_data, preview_rt, result, source_file,
-                                         shared_axis=shared_preview, tic=preview_tic)
+                                         shared_axis=shared_preview, tic=preview_tic,
+                                         reference_trace=reference_trace)
             if preview is not None:
                 uns["eic_preview"] = preview
         return cls(
@@ -555,10 +582,13 @@ class CyESIData(AnnData):
         mass_axis=None,
         lockmass=None,
         save_eic_preview=True,
+        exclude_ms2=True,
         **preprocess_kwargs,
     ):
         """Load one mzML/mzXML/vendor RAW file and return cell-level AnnData."""
         lockmass = LockMassConfig.from_settings(lockmass)
+        if not exclude_ms2:
+            frame_metadata = tuple(dict.fromkeys([*(frame_metadata or ()), "ms_level"]))
         reference_mz = reference_mz if reference_mz is not None else ref_mz
         if reference_mz is None:
             raise ValueError("reference_mz is required")
@@ -593,6 +623,7 @@ class CyESIData(AnnData):
                 resolution_200=resolution,
                 points_per_fwhm=resample_points_per_fwhm,
                 ms_level=1,
+                include_ms2=not exclude_ms2,
                 intensity_dtype=dtype,
                 lockmass_factors=factors,
                 **selection,
@@ -633,6 +664,7 @@ class CyESIData(AnnData):
             mz_list,
             ppm_tol,
             ms_level=1,
+            include_ms2=not exclude_ms2,
             dtype=dtype,
             mz_dtype=np.float64,
             prominence_ratio=prominence_ratio,
@@ -679,7 +711,7 @@ class CyESIData(AnnData):
                     "intensity": spectrum_data[1],
                     "candidate_mz": np.asarray(mz_list, dtype=np.float64),
                     "retained_feature_mz": obj.var["mz"].to_numpy(dtype=np.float64),
-                    "ms_level": 1,
+                    **({"ms_level": 1} if exclude_ms2 else {"ms_levels": [1, 2]}),
                     "aggregation": "uploaded" if mass_axis is not None else "sum",
                     "mz_range": [float(mz_range[0]), float(mz_range[1])],
                 }
@@ -689,7 +721,7 @@ class CyESIData(AnnData):
                 "ppm_tol": float(ppm_tol),
                 "resolution": float(resolution),
                 "ms_peak_snr_threshold": float(ms_peak_snr_threshold),
-                "ms_level": 1,
+                **({"ms_level": 1} if exclude_ms2 else {"ms_levels": [1, 2]}),
                 "mz_range": [float(mz_range[0]), float(mz_range[1])],
             }
         )
@@ -729,10 +761,13 @@ class CyESIData(AnnData):
         mass_axis=None,
         lockmass=None,
         save_eic_preview=True,
+        exclude_ms2=True,
         **preprocess_kwargs,
     ):
         """Process a directory using a shared feature axis and bounded memory."""
         lockmass = LockMassConfig.from_settings(lockmass)
+        if not exclude_ms2:
+            frame_metadata = tuple(dict.fromkeys([*(frame_metadata or ()), "ms_level"]))
         reference_mz = reference_mz if reference_mz is not None else ref_mz
         if reference_mz is None:
             raise ValueError("reference_mz is required")
@@ -777,6 +812,7 @@ class CyESIData(AnnData):
                     resolution_200=resolution,
                     points_per_fwhm=resample_points_per_fwhm,
                     ms_level=1,
+                    include_ms2=not exclude_ms2,
                     intensity_dtype=dtype,
                     lockmass_factors=file_factors(exp, path, selection, 0.4 * file_index / len(files)),
                     **selection,
@@ -862,6 +898,7 @@ class CyESIData(AnnData):
                 mz_list,
                 ppm_tol,
                 ms_level=1,
+                include_ms2=not exclude_ms2,
                 dtype=dtype,
                 mz_dtype=np.float64,
                 prominence_ratio=prominence_ratio,
@@ -916,6 +953,20 @@ class CyESIData(AnnData):
                     f"文件级细胞提取: {file_index + 1}/{len(file_records)} files",
                 )
 
+        return cls._merge_shared_objects(
+            objects, file_records, dataset=dir_path, dtype=dtype, reference_mz=reference_mz,
+            reference_mode=reference_mode, ppm_tol=ppm_tol, resolution=resolution, mz_range=mz_range,
+            exclude_ms2=exclude_ms2, mz_list=mz_list, spectrum_data=spectrum_data,
+            mass_axis=mass_axis, lockmass=lockmass, calibrations=calibrations,
+            progress_callback=progress_callback,
+        )
+
+    @classmethod
+    def _merge_shared_objects(
+        cls, objects, file_records, *, dataset, dtype, reference_mz, reference_mode, ppm_tol,
+        resolution, mz_range, exclude_ms2, mz_list, spectrum_data, mass_axis=None,
+        lockmass=None, calibrations=None, progress_callback=None,
+    ):
         all_features = pd.Index(
             sorted(
                 {name for obj in objects for name in obj.var_names},
@@ -971,17 +1022,18 @@ class CyESIData(AnnData):
                     path.name: dict(meta) for path, meta in file_records
                 },
                 "file_meta": {
-                    "name": Path(dir_path).name if isinstance(dir_path, (str, Path)) else "selected_files",
+                    "name": Path(dataset).name if isinstance(dataset, (str, Path)) else "selected_files",
                     "reference_mz": np.atleast_1d(reference_mz).astype(float).tolist(),
                 },
                 "processing": {
                     "architecture": "shared_axis_sequential",
-                    "n_files": len(files),
+                    "n_files": len(file_records),
                     "reference_mode": reference_mode,
+                    **_merged_reference_qc(objects[0], obs),
                     "ppm_tol": float(ppm_tol),
                     "resolution": float(resolution),
                     "shared_feature_count": int(len(mz_list)),
-                    "ms_level": 1,
+                    **({"ms_level": 1} if exclude_ms2 else {"ms_levels": [1, 2]}),
                     "mz_range": [float(mz_range[0]), float(mz_range[1])],
                 },
             },
@@ -992,7 +1044,7 @@ class CyESIData(AnnData):
         if "eic_preview" in objects[0].uns:
             result.uns["eic_preview"] = select_preview_features(objects[0].uns["eic_preview"], dict(zip(all_features, all_features)))
         if calibrations:
-            result.uns["lockmass"] = lockmass_metadata(lockmass, [calibrations[path] for path in files])
+            result.uns["lockmass"] = lockmass_metadata(lockmass, [calibrations[path] for path, _ in file_records])
         if spectrum_data is not None:
             result.uns["summed_spectra"] = {
                 "shared_all_files": {
@@ -1000,9 +1052,9 @@ class CyESIData(AnnData):
                     "intensity": spectrum_data[1],
                     "candidate_mz": np.asarray(mz_list, dtype=np.float64),
                     "retained_feature_mz": result.var["mz"].to_numpy(dtype=np.float64),
-                    "ms_level": 1,
+                    **({"ms_level": 1} if exclude_ms2 else {"ms_levels": [1, 2]}),
                     "aggregation": "uploaded" if mass_axis is not None else "sum_across_files",
-                    "source_files": [path.name for path in files],
+                    "source_files": [path.name for path, _ in file_records],
                     "mz_range": [float(mz_range[0]), float(mz_range[1])],
                 }
             }
@@ -1090,16 +1142,23 @@ class CyESIData(AnnData):
             ppm_tolerance=feature_merge_ppm,
             dataset_name=Path(dir_path).name if isinstance(dir_path, (str, Path)) else "selected_files",
         )
+        return cls._finish_independent_objects(
+            result, objects, feature_merge_ppm, kwargs.get("resolution", 35000.),
+            kwargs.get("exclude_ms2", True), kwargs.get("mz_range", (100.0, 1000.0)), progress_callback,
+        )
+
+    @staticmethod
+    def _finish_independent_objects(result, objects, feature_merge_ppm, resolution, exclude_ms2, mz_range,
+                                    progress_callback=None):
         result.uns["processing"].update(
             {
                 "feature_strategy": "independent",
-                "n_files": len(files),
+                "n_files": len(objects),
                 "feature_merge_ppm": float(feature_merge_ppm),
-                "ms_level": 1,
-                "mz_range": [
-                    float(kwargs.get("mz_range", (100.0, 1000.0))[0]),
-                    float(kwargs.get("mz_range", (100.0, 1000.0))[1]),
-                ],
+                "resolution": float(resolution),
+                **_merged_reference_qc(objects[0], result.obs),
+                **({"ms_level": 1} if exclude_ms2 else {"ms_levels": [1, 2]}),
+                "mz_range": list(map(float, mz_range)),
             }
         )
         if progress_callback is not None:
@@ -1119,26 +1178,7 @@ class CyESIData(AnnData):
     ):
         if not objects:
             raise ValueError("objects must contain at least one CyESIData")
-        entries = sorted(
-            (
-                (float(mz), object_index, feature_index)
-                for object_index, obj in enumerate(objects)
-                for feature_index, mz in enumerate(obj.var["mz"].to_numpy(dtype=float))
-            ),
-            key=lambda item: item[0],
-        )
-        clusters = []
-        for mz, object_index, feature_index in entries:
-            if not clusters:
-                clusters.append({"mz": [mz], "members": [(object_index, feature_index)]})
-                continue
-            center = float(np.median(clusters[-1]["mz"]))
-            ppm_error = abs(mz - center) / center * 1e6
-            if ppm_error <= ppm_tolerance:
-                clusters[-1]["mz"].append(mz)
-                clusters[-1]["members"].append((object_index, feature_index))
-            else:
-                clusters.append({"mz": [mz], "members": [(object_index, feature_index)]})
+        clusters = cluster_mass_axes([obj.var["mz"].to_numpy(dtype=float) for obj in objects], ppm_tolerance)
 
         centers = np.asarray(
             [np.median(cluster["mz"]) for cluster in clusters], dtype=float

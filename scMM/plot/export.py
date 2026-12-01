@@ -321,8 +321,10 @@ def render_figure(figure, *, file_format="svg", width=8, height=6, dpi=300,
                             label.set_ha("right")
             if xaxis and yaxis and xaxis.visible is False and yaxis.visible is False:
                 ax.set_axis_off()
-            if xaxis and xaxis.range is not None: ax.set_xlim(*xaxis.range)
-            if yaxis and yaxis.range is not None and metadata.get("scmm_plot") != "distribution": ax.set_ylim(*yaxis.range)
+            if xaxis and xaxis.range is not None:
+                ax.set_xlim(*(np.power(10., xaxis.range) if xaxis.type == "log" else xaxis.range))
+            if yaxis and yaxis.range is not None and metadata.get("scmm_plot") != "distribution":
+                ax.set_ylim(*(np.power(10., yaxis.range) if yaxis.type == "log" else yaxis.range))
             if xaxis and xaxis.autorange == "reversed": ax.invert_xaxis()
             if yaxis and yaxis.autorange == "reversed": ax.invert_yaxis()
             if xscale != "linear": ax.set_xscale(xscale)

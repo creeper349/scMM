@@ -57,14 +57,19 @@ def test_batch_dialog_autofills_acquisition_and_preserves_manual_edits(tmp_path,
     radio.set_value(radio.options[2]).run()
     next(button for button in app.button if button.label == "📁 选择文件夹或多个质谱文件").click().run()
     assert not app.exception
-    assert app.number_input(key="processing_mz_min").value == 80.
-    assert app.number_input(key="processing_mz_max").value == 1500.
-    assert app.number_input(key="processing_resolution").value == 50000.
-    app.number_input(key="processing_resolution").set_value(45000.).run()
-    assert app.number_input(key="processing_resolution").value == 45000.
+    from test_processing_graph import node_widget
+
+    assert app.number_input(key=node_widget(app, "frames", "mz_min")).value == 80.
+    assert app.number_input(key=node_widget(app, "frames", "mz_max")).value == 1500.
+    assert app.number_input(key=node_widget(app, "frames", "resolution")).value == 50000.
+    app.number_input(key=node_widget(app, "frames", "resolution")).set_value(45000.).run()
+    assert app.number_input(key=node_widget(app, "frames", "resolution")).value == 45000.
     app.text_area(key="input_path").set_value("").run()
-    assert app.number_input(key="processing_resolution").value == 35000.
-    assert app.number_input(key="processing_mz_max").value == 1000.
+    assert app.number_input(key=node_widget(app, "frames", "resolution")).value == 45000.
+    assert app.number_input(key=node_widget(app, "frames", "mz_max")).value == 1000.
+    app.button(key=node_widget(app, "frames", "reset_acquisition")).click().run()
+    assert app.number_input(key=node_widget(app, "frames", "resolution")).value == 35000.
+
 
 
 def test_correlation_distribution_calculates_labels_and_exports():
@@ -254,6 +259,50 @@ def test_gate_selection_fraction_and_active_export_color(monkeypatch):
     assert not app.exception
     payload = app.session_state["cell_gate_matplotlib_preview"]["payload"]
     assert b"#ef4444" in payload
+
+
+def test_derived_obs_range_filter_and_log_gate():
+    import json
+    import numpy as np
+
+    app = AppTest.from_string("""
+import streamlit as st
+import numpy as np
+from scMM.file.data import CyESIData
+from scMM.webapp import _state, page_preprocess
+_state(st)
+if st.session_state.data is None:
+    st.session_state.data = CyESIData(X=np.array([[0., 2.], [1., 0.], [4., 2.], [10., 2.]]))
+page_preprocess()
+""", default_timeout=30).run()
+    app.multiselect(key="derived_operands").set_value(["feature · 0", "feature · 1"])
+    app.text_input(key="derived_formula").set_value("(v1 / v2) * 2")
+    app.text_input(key="derived_name").set_value("ratio")
+    app.run()
+    app.button(key="derived_compute").click().run()
+    assert not app.exception
+    np.testing.assert_allclose(app.session_state.data.obs["ratio"], [0., np.nan, 4., 10.])
+    app.selectbox(key="outlier_range_source").set_value("obs · ratio").run()
+    app.number_input(key="outlier_max_obs · ratio").set_value(4.)
+    app.checkbox(key="outlier_range_missing").check()
+    app.button(key="outlier_range_apply").click().run()
+    data = app.session_state.data
+    assert data.obs["cell_keep_value_range"].dtype == np.uint8
+    assert data.cell_keep_mask().tolist() == [True, False, True, False]
+    app.selectbox(key="gate_x").set_value("feature · 0")
+    app.selectbox(key="gate_y").set_value("feature · 1")
+    app.checkbox(key="gate_x_log").check().run()
+    charts = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+    plot = next(chart for chart in charts if chart["layout"].get("meta", {}).get("scmm_plot") == "cell_gate")
+    assert plot["layout"]["xaxis"]["type"] == "log"
+    assert plot["layout"]["yaxis"]["type"] == "linear"
+    assert any("1 个非正值细胞" in caption.value for caption in app.caption)
+    app.checkbox(key="gate_x_log").uncheck()
+    app.checkbox(key="gate_y_log").check().run()
+    charts = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+    plot = next(chart for chart in charts if chart["layout"].get("meta", {}).get("scmm_plot") == "cell_gate")
+    assert plot["layout"]["xaxis"]["type"] == "linear"
+    assert plot["layout"]["yaxis"]["type"] == "log"
 
 
 def test_targeted_analysis_and_matplotlib_preview_dialog():

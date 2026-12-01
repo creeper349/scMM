@@ -153,6 +153,9 @@ def sum_spec(
     rt_range=None,
     frame_range=None,
     lockmass_factors=None,
+    include_ms2=False,
+    frame_ids=None,
+    progress_callback=None,
 ):
 
     mz_min, mz_max = map(float, mz_range)
@@ -166,7 +169,14 @@ def sum_spec(
     acc = np.zeros_like(mz_grid, dtype=np.float64)
     total_spectra = 0
 
-    for frame_id, spec in selected_frames(exp, ms_level=ms_level, rt_range=rt_range, frame_range=frame_range):
+    total = len(frame_ids) if frame_ids is not None else exp.getNrSpectra() if progress_callback else 0
+    step = max(total // 100, 1)
+    for position, (frame_id, spec) in enumerate(selected_frames(
+        exp, ms_level=ms_level, include_ms2=include_ms2, rt_range=rt_range,
+        frame_range=frame_range, frame_ids=frame_ids,
+    ), 1):
+        if progress_callback is not None and position % step == 0:
+            progress_callback(position / total)
 
         mz, inten = spec.get_peaks()
         mz, inten = _prepare_sorted_unique_peaks(mz, inten)
@@ -206,7 +216,8 @@ def sum_spec(
         total_spectra += 1
 
     if total_spectra == 0:
-        raise ValueError(f"No MS{int(ms_level)} spectra found.")
+        levels = f"MS{ms_level}/MS2" if include_ms2 else f"MS{ms_level}"
+        raise ValueError(f"No {levels} spectra found.")
 
     out_intensity = acc / total_spectra if normalize else acc
 
@@ -233,6 +244,36 @@ def sum_spec(
 
     return spec_out
 
+def _valley_boundary(intensity, first, second):
+    between = intensity[first + 1:second]
+    minima = np.flatnonzero(between == between.min()) + first + 1
+    if len(minima) == 1:
+        return int(minima[0]) + 1
+    plateaus = np.split(minima, np.flatnonzero(np.diff(minima) > 1) + 1)
+    midpoints = np.asarray([(part[0] + part[-1]) // 2 for part in plateaus])
+    return int(midpoints[np.argmin(np.abs(midpoints - (first + second) / 2))]) + 1
+
+
+def _targeted_peak_positions(mz, intensity, peaks, intervals, resolution, window_factor):
+    # With nonnegative heights, a weighted centroid cannot leave its sample
+    # window. The envelope includes one extra point around the rounded radius.
+    if (len(mz) < 3 or mz[0] <= 0 or not np.isfinite(mz).all()
+            or not (np.isfinite(intensity).all() and (intensity >= 0).all())
+            or not (np.isfinite(resolution) and resolution > 0 and np.isfinite(window_factor))):
+        return np.arange(len(peaks))
+    spacing = (mz[peaks + 1] - mz[peaks - 1]) / 2
+    valid = spacing > 0
+    points = np.divide(window_factor * orbitrap_fwhm_at_mz(mz[peaks], resolution), spacing,
+                       where=valid, out=np.zeros(len(peaks)))
+    radius = np.where(valid, np.clip(np.ceil(points) + 1, 2, len(mz)), 0).astype(np.intp)
+    left = mz[np.maximum(0, peaks - radius)]
+    right = mz[np.minimum(len(mz) - 1, peaks + radius)]
+    closest = np.searchsorted(intervals[:, 1], left)
+    valid = closest < len(intervals)
+    selected = np.flatnonzero(valid)
+    return selected[intervals[closest[valid], 0] <= right[valid]]
+
+
 def extract_peaks(
     spec: oms.MSSpectrum,
     dtype=np.float32,
@@ -244,6 +285,7 @@ def extract_peaks(
     window_fwhm_factor: float = 1.0,   
     centroid_intensity_mode: str = "apex",
     mass_divisor: float = 1.0,
+    match_ranges: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
 
     # m/z values remain float64 by default because centroid locations and ppm
@@ -292,19 +334,18 @@ def extract_peaks(
 
     n = mz.size
 
-    boundaries = [0]
+    boundaries = {0: 0, len(peak_idx): n}
+    positions = range(len(peak_idx))
     if method == "centroid":
-        for first, second in zip(peak_idx[:-1], peak_idx[1:]):
-            between = intensity[first + 1:second]
-            minima = np.flatnonzero(between == between.min()) + first + 1
-            plateaus = np.split(minima, np.flatnonzero(np.diff(minima) > 1) + 1)
-            midpoints = np.asarray([(part[0] + part[-1]) // 2 for part in plateaus])
-            valley = midpoints[np.argmin(np.abs(midpoints - (first + second) / 2))]
-            # The valley sample belongs to the left peak only.
-            boundaries.append(int(valley) + 1)
-    boundaries.append(n)
+        if match_ranges is None:
+            boundaries.update((j, _valley_boundary(intensity, peak_idx[j - 1], peak_idx[j]))
+                              for j in range(1, len(peak_idx)))
+        else:
+            positions = _targeted_peak_positions(mz, intensity, peak_idx, match_ranges, resolution_200,
+                                                window_fwhm_factor)
 
-    for peak_number, i in enumerate(peak_idx):
+    for peak_number in positions:
+        i = peak_idx[peak_number]
         mz0 = float(mz[i])
 
         fwhm = orbitrap_fwhm_at_mz(mz0, resolution_200)
@@ -329,6 +370,9 @@ def extract_peaks(
         left = max(0, i - half_window_pts)
         right = min(n, i + half_window_pts + 1)
         if method == "centroid":
+            for j in (peak_number, peak_number + 1):
+                if j not in boundaries:
+                    boundaries[j] = _valley_boundary(intensity, peak_idx[j - 1], peak_idx[j])
             left = max(left, boundaries[peak_number])
             right = min(right, boundaries[peak_number + 1])
 
@@ -408,6 +452,38 @@ def extract_peaks(
         np.asarray(peak_int_out, dtype=intensity_dtype),
     )
 
+def _window_signal(mz, intensity, targets, half_width, limits, reduction, sigma_fraction, dtype):
+    starts = np.searchsorted(mz, limits[0], side="left")
+    counts = np.searchsorted(mz, limits[1], side="right") - starts
+    covered = counts > 0
+    result = np.zeros(len(targets), dtype=dtype)
+    if not covered.any():
+        return result
+    counts = counts[covered]
+    offsets = np.cumsum(counts) - counts
+    indices = np.repeat(starts[covered] - offsets, counts) + np.arange(counts.sum())
+    samples = intensity[indices].astype(np.float64, copy=False)
+    if reduction == "max":
+        result[covered] = np.maximum.reduceat(samples, offsets)
+        return result
+    if reduction in {"bartlett", "gaussian"}:
+        distance = np.abs(mz[indices] - np.repeat(targets[covered], counts)) / np.repeat(half_width[covered], counts)
+        weights = np.maximum(1. - distance, 0.) if reduction == "bartlett" else np.exp(-0.5 * (distance / sigma_fraction)**2)
+        samples = samples * weights
+    result[covered] = np.add.reduceat(samples, offsets)
+    return result
+
+
+def _nearest_peak_signal(mz, intensity, targets, ppm):
+    position = np.searchsorted(mz, targets)
+    left = np.maximum(position - 1, 0)
+    right = np.minimum(position, len(mz) - 1)
+    dl, dr = np.abs(mz[left] - targets), np.abs(mz[right] - targets)
+    nearest = np.where(dl <= dr, left, right)
+    inside = np.minimum(dl, dr) / targets * 1e6 <= ppm
+    return np.where(inside, intensity[nearest], 0)
+
+
 def align_frame(
         exp: oms.MSExperiment,
         mz_list,
@@ -421,9 +497,16 @@ def align_frame(
         frame_range=None,
         lockmass_factors=None,
         collect_tic=False,
+        include_ms2=False,
+        progress_callback=None,
+        targeted=False,
+        extraction_method="centroid",
+        window_reduction="sum",
+        gaussian_sigma_fraction=0.5,
+        centroid_match="legacy_max",
         **kwargs
     ):
-    """Align MS1 frames to a target m/z list.
+    """Align selected spectral frames to a target m/z list.
 
     Parameters
     ----------
@@ -458,6 +541,10 @@ def align_frame(
     -----
     Providing ``out`` changes only storage, not matching or aggregation logic.
     The returned DataFrame preserves the historical API.
+    ``targeted`` limits centroid calculations to peaks that could match a target.
+    ``extraction_method`` selects centroid matching, profile interpolation, or
+    independent ppm windows on the acquired samples. Gaussian sigma is a
+    fraction of the ppm half-width, and weights are truncated at that window.
     """
 
     intensity_dtype = np.dtype(dtype)
@@ -468,37 +555,54 @@ def align_frame(
     targets = np.asarray(mz_list, dtype=mz_dtype)
     if targets.ndim != 1 or targets.size == 0:
         raise ValueError("mz_list must be a non-empty 1D array-like.")
+    if extraction_method not in {"centroid", "window", "linear"}:
+        raise ValueError(f"Unknown EIC extraction method: {extraction_method}")
+    if extraction_method == "window":
+        if not np.isfinite(ppm) or ppm <= 0 or np.any(~np.isfinite(targets) | (targets <= 0)):
+            raise ValueError("Window EIC requires positive, finite target masses and ppm tolerance.")
+        if window_reduction not in {"sum", "max", "bartlett", "gaussian"}:
+            raise ValueError(f"Unknown EIC window intensity rule: {window_reduction}")
+        if window_reduction == "gaussian" and not (np.isfinite(gaussian_sigma_fraction) and gaussian_sigma_fraction > 0):
+            raise ValueError("Gaussian sigma must be positive and finite.")
+    if extraction_method == "centroid" and centroid_match not in {"legacy_max", "nearest"}:
+        raise ValueError(f"Unknown centroid matching rule: {centroid_match}")
 
     order = np.argsort(targets)
     targets_sorted = targets[order]
 
     n_targets = targets_sorted.size
     resolution = kwargs.get("resolution_200", 70000.0)
+    half_width = targets * ppm * 1e-6 if extraction_method == "window" else None
+    limits = (targets - half_width, targets + half_width) if half_width is not None else None
+    match_ranges = None
+    if extraction_method == "centroid" and targeted and 0 < ppm < 1e6 and np.all(np.isfinite(targets) & (targets > 0)):
+        padding = targets_sorted * ppm * 1e-6 + 8 * np.spacing(targets_sorted)
+        match_ranges = np.column_stack((targets_sorted - padding, targets_sorted + padding))
 
-    spectra = []
+    spectra = selected_frames(exp, ms_level=ms_level, include_ms2=include_ms2, rt_range=rt_range, frame_range=frame_range)
+    if out is not None or not targeted or rt_range is not None or not hasattr(exp, "getNrSpectra"):
+        spectra = list(spectra)
+        capacity = len(spectra)
+    else:
+        capacity = exp.getNrSpectra()
+        if frame_range is not None:
+            start, stop = frame_range
+            capacity = max(0, min(capacity, int(stop) + 1) - max(0, int(np.ceil(start))))
     rt_list = []
     frame_ids = []
     native_ids = []
-
-    for i, spec in selected_frames(exp, ms_level=ms_level, rt_range=rt_range, frame_range=frame_range):
-        spectra.append((i, spec))
-        rt_list.append(spec.getRT())
-        frame_ids.append(i)
-        native_ids.append(spec.getNativeID())
-
-    n_frames = len(spectra)
-    if n_frames == 0:
-        raise ValueError(f"No MS{int(ms_level)} spectra found.")
+    ms_levels = []
+    tics = []
 
     if out is None:
-        X = np.zeros((n_frames, n_targets), dtype=intensity_dtype)
+        X = np.zeros((capacity, n_targets), dtype=intensity_dtype)
     else:
         if not isinstance(out, np.ndarray):
             raise TypeError("out must be a writable numpy.ndarray or None.")
-        if out.shape != (n_frames, n_targets):
+        if out.shape != (capacity, n_targets):
             raise ValueError(
                 "out has incompatible shape: "
-                f"expected {(n_frames, n_targets)}, got {out.shape}."
+                f"expected {(capacity, n_targets)}, got {out.shape}."
             )
         if not out.flags.writeable:
             raise ValueError("out must be writable.")
@@ -514,12 +618,40 @@ def align_frame(
         # np.zeros-based implementation.
         X.fill(0)
 
+    step = max(capacity // 100, 1)
     for row_idx, (frame_id, spec) in enumerate(spectra):
+        if progress_callback is not None and row_idx % step == 0:
+            progress_callback(row_idx / capacity)
+        rt_list.append(spec.getRT())
+        frame_ids.append(frame_id)
+        native_ids.append(spec.getNativeID())
+        ms_levels.append(spec.getMSLevel())
+        if collect_tic:
+            tics.append(spec.calculateTIC())
 
         divisor = 1.0 if lockmass_factors is None else lockmass_factors.get(frame_id, 1.0)
-        if lockmass_factors is not None and is_centroid_scan(spec, resolution):
+        if extraction_method != "centroid":
             mz, inten = spec.get_peaks()
-            mz = mz / divisor
+            if not mz.size:
+                continue
+            if extraction_method == "linear" and is_centroid_scan(spec, resolution):
+                raise ValueError(f"Profile interpolation requires profile spectra (frame {frame_id} is centroided).")
+            if divisor != 1.:
+                mz = mz / divisor
+            if not spec.isSorted():
+                order_by_mass = np.argsort(mz, kind="stable")
+                mz, inten = mz[order_by_mass], inten[order_by_mass]
+            if extraction_method == "linear":
+                X[row_idx] = np.interp(targets, mz, inten, left=0., right=0.)
+            else:
+                X[row_idx] = _window_signal(mz, inten, targets, half_width, limits, window_reduction,
+                                            gaussian_sigma_fraction, intensity_dtype)
+            continue
+        if ((lockmass_factors is not None and is_centroid_scan(spec, resolution)) or
+                (centroid_match == "nearest" and spec.getType() == oms.SpectrumSettings.SpectrumType.CENTROID)):
+            mz, inten = spec.get_peaks()
+            if divisor != 1.:
+                mz = mz / divisor
         else:
             mz, inten = extract_peaks(
                 spec, dtype=dtype, mz_dtype=mz_dtype, mass_divisor=divisor,
@@ -529,6 +661,7 @@ def align_frame(
                 resolution_200=resolution,
                 window_fwhm_factor=kwargs.get("window_fwhm_factor", 1.0),
                 centroid_intensity_mode=kwargs.get("centroid_intensity_mode", "apex"),
+                match_ranges=match_ranges,
             )
 
         if mz.size == 0:
@@ -541,6 +674,10 @@ def align_frame(
             idx = np.argsort(mz)
             mz = mz[idx]
             inten = inten[idx]
+
+        if centroid_match == "nearest":
+            X[row_idx] = _nearest_peak_signal(mz, inten, targets, ppm)
+            continue
 
         # For each extracted peak, find nearest target
         pos = np.searchsorted(targets_sorted, mz)
@@ -592,18 +729,23 @@ def align_frame(
         else:
             raise ValueError("aggregate must be 'sum' or 'max'")
 
-    df = pd.DataFrame(X, index=frame_ids, columns=targets)
+    if not frame_ids:
+        levels = f"MS{ms_level}/MS2" if include_ms2 else f"MS{ms_level}"
+        raise ValueError(f"No {levels} spectra found.")
+    if progress_callback is not None:
+        progress_callback(1.)
+    df = pd.DataFrame(X[:len(frame_ids)], index=frame_ids, columns=targets)
     df.index.name = "frame"
 
     rt_df = pd.DataFrame(
         {
             "rt": rt_list,
-            "ms_level": np.ones(n_frames, dtype=np.int8),
+            "ms_level": np.asarray(ms_levels, dtype=np.int8),
             "native_id": native_ids,
         },
         index=frame_ids,
     )
     if collect_tic:
-        rt_df["tic"] = [spec.calculateTIC() for _, spec in spectra]
+        rt_df["tic"] = tics
 
     return df, rt_df

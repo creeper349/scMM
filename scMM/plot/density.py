@@ -41,7 +41,12 @@ def _density_ticks(levels):
     return ticks[(ticks >= low) & (ticks <= high)]
 
 
-def _hexbin_traces(x, y, gridsize, cmap, colorbar):
+def axis_values(values, log):
+    """Convert log10 analysis coordinates back to their original axis units."""
+    return np.power(10., values) if log else np.asarray(values)
+
+
+def _hexbin_traces(x, y, gridsize, cmap, colorbar, log_x, log_y):
     from matplotlib.figure import Figure
     import plotly.graph_objects as go
 
@@ -55,22 +60,24 @@ def _hexbin_traces(x, y, gridsize, cmap, colorbar):
         vertices = centers[counts == value, None] + polygon
         xy = np.concatenate((vertices, np.full((len(vertices), 1, 2), np.nan)), axis=1).reshape(-1, 2)
         color = to_hex(palette(lookup(value)))
-        yield go.Scatter(x=xy[:, 0], y=xy[:, 1], mode="lines", fill="toself",
+        yield go.Scatter(x=axis_values(xy[:, 0], log_x), y=axis_values(xy[:, 1], log_y), mode="lines", fill="toself",
                          line=dict(color=color, width=.4), fillcolor=color, hoverinfo="skip", showlegend=False)
-    yield go.Scatter(x=centers[:, 0], y=centers[:, 1], mode="markers", showlegend=False,
+    yield go.Scatter(x=axis_values(centers[:, 0], log_x), y=axis_values(centers[:, 1], log_y),
+                     mode="markers", showlegend=False,
                      marker=dict(size=6, opacity=.01, color=counts, cmin=0, cmax=vmax, colorscale=plotly_scale(cmap),
                                  showscale=True, colorbar=dict(colorbar, title="Cells")),
                      customdata=counts,
                      hovertemplate="%{x:.4g}, %{y:.4g}<br>Cells: %{customdata:g}<extra></extra>")
 
 
-def plotly_density(figure, x, y, *, style, gridsize, cmap, filled=True, row=1, colorbar=None):
+def plotly_density(figure, x, y, *, style, gridsize, cmap, filled=True, row=1, colorbar=None,
+                   log_x=False, log_y=False):
     """Draw bands only inside the chosen contour levels, leaving the plot background visible."""
     from contourpy import contour_generator
 
     colorbar = colorbar or {}
     if style == "Hexbin":
-        for trace in _hexbin_traces(x, y, gridsize, cmap, colorbar):
+        for trace in _hexbin_traces(x, y, gridsize, cmap, colorbar, log_x, log_y):
             figure.add_trace(trace, row=row, col=1)
         return
 
@@ -78,7 +85,8 @@ def plotly_density(figure, x, y, *, style, gridsize, cmap, filled=True, row=1, c
     generator = contour_generator(x=xx, y=yy, z=density, fill_type="OuterOffset", line_type="Separate")
 
     def path(coords, closed=False):
-        return "M " + " L ".join(f"{a:.12g},{b:.12g}" for a, b in coords) + (" Z" if closed else "")
+        x, y = axis_values(coords[:, 0], log_x), axis_values(coords[:, 1], log_y)
+        return "M " + " L ".join(f"{a:.12g},{b:.12g}" for a, b in zip(x, y)) + (" Z" if closed else "")
 
     for low, high, color in zip(levels[:-1], levels[1:], colors):
         if filled:
@@ -94,13 +102,14 @@ def plotly_density(figure, x, y, *, style, gridsize, cmap, filled=True, row=1, c
     fractions = (levels - levels[0]) / (levels[-1] - levels[0])
     scale = [[float(bound), color] for low, high, color in zip(fractions[:-1], fractions[1:], colors)
              for bound in (low, high)]
-    figure.add_scatter(x=xx[[0, -1]], y=yy[[0, -1]], mode="markers", hoverinfo="skip", showlegend=False,
+    figure.add_scatter(x=axis_values(xx[[0, -1]], log_x), y=axis_values(yy[[0, -1]], log_y),
+                       mode="markers", hoverinfo="skip", showlegend=False,
                        marker=dict(color=levels[[0, -1]], opacity=0, colorscale=scale, showscale=True,
                                    colorbar=dict(colorbar, title="Smoothed cell count",
                                                  tickvals=_density_ticks(levels))), row=row, col=1)
 
 
-def matplotlib_density(ax, x, y, *, style, gridsize, cmap, filled=True):
+def matplotlib_density(ax, x, y, *, style, gridsize, cmap, filled=True, log_x=False, log_y=False, colorbar_axis=None):
     from matplotlib.cm import ScalarMappable
 
     ax.set_facecolor("white")
@@ -109,16 +118,19 @@ def matplotlib_density(ax, x, y, *, style, gridsize, cmap, filled=True):
     ax.spines[["top", "right"]].set_visible(False)
     ax.grid(color="#e8ebf0", linewidth=.7)
     if style == "Hexbin":
-        image = ax.hexbin(x, y, gridsize=gridsize, mincnt=1, cmap=_palette(cmap), vmin=0, zorder=1)
+        image = ax.hexbin(axis_values(x, log_x), axis_values(y, log_y), gridsize=gridsize, mincnt=1,
+                          xscale="log" if log_x else "linear", yscale="log" if log_y else "linear",
+                          cmap=_palette(cmap), vmin=0, zorder=1)
         image.set_clim(0, max(1, image.get_array().max()))
-        ax.figure.colorbar(image, ax=ax, label="Cells")
+        ax.figure.colorbar(image, ax=ax, cax=colorbar_axis, label="Cells")
         return
 
     xx, yy, density, levels, colors = _contours(x, y, gridsize, cmap, filled)
+    xx, yy = axis_values(xx, log_x), axis_values(yy, log_y)
     if filled:
         ax.contourf(xx, yy, density, levels=levels, colors=colors, zorder=1)
     else:
         ax.contour(xx, yy, density, levels=levels[:-1], colors=colors, linewidths=1.1, zorder=1)
     palette = ListedColormap(colors)
-    ax.figure.colorbar(ScalarMappable(norm=BoundaryNorm(levels, len(colors)), cmap=palette), ax=ax,
+    ax.figure.colorbar(ScalarMappable(norm=BoundaryNorm(levels, len(colors)), cmap=palette), ax=ax, cax=colorbar_axis,
                        ticks=_density_ticks(levels), label="Smoothed cell count")

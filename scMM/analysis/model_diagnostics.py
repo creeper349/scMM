@@ -59,7 +59,8 @@ def fitted_importance(analyzer, progress=None):
             samples.append(_validation_importance(model, analyzer.X_train_[valid], analyzer.y_train_[valid], seed + fold))
         drops = np.concatenate(samples, axis=1)
         source = "cross_validation"
-    return source, pd.DataFrame({"Mean decrease": drops.mean(axis=1), "SD": drops.std(axis=1)}, index=features)
+    return source, pd.DataFrame({"Mean decrease": drops.mean(axis=1), "SD": drops.std(axis=1)},
+                                index=pd.Index(analyzer.input_feature_names, name="feature_id"))
 
 
 def _label_permuter(labels, groups):

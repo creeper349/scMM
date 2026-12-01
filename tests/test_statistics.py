@@ -15,7 +15,8 @@ def test_group_tests_and_permutation_association():
     for method in ["Welch", "Mann-Whitney"]:
         assert compare_groups([a, c], method)[1] < .001
     x = np.arange(40.)
-    result = numeric_association(x, 2 * x + rng.normal(0, .1, 40), permutations=199)
+    result = numeric_association(x, -2 * x + rng.normal(0, .1, 40), permutations=199)
+    assert result["pearson_r"] < -.99
     assert result["r2"] > .99
     assert result["permutation_p"] <= .01
     assert (result["line"].upper >= result["line"].lower).all()
@@ -47,6 +48,7 @@ _association_ui(localize(st), st.session_state.data)
         assert app.session_state.association_result[2] is result
         spec = json.loads(app.get("plotly_chart")[0].proto.spec)
         assert spec["layout"]["meta"]["scmm_density_style"] == style
+        assert "Pearson r = " in spec["layout"]["title"]["text"] and "R²" not in spec["layout"]["title"]["text"]
         assert any(trace.get("name") == "OLS fit" for trace in spec["data"])
         assert any(trace.get("fill") == "tonexty" for trace in spec["data"])
     app.checkbox(key="association_contour_fill").uncheck()
@@ -61,6 +63,85 @@ _association_ui(localize(st), st.session_state.data)
     assert not app.exception and not app.error
     svg = app.session_state["numeric_association_matplotlib_preview"]["payload"]
     assert b"<text" in svg and b"OLS fit" in svg and b"95% CI" in svg and b"Permutation p" in svg
+    assert b"Pearson r = " in svg and "R²".encode("utf-8") not in svg
+
+
+def test_association_uses_independent_log_scales():
+    x = np.array([-1., 0., 1., 10., 100., 1000., 10000.])
+    y = np.array([3., 1., 2., 4., 8., 16., 32.])
+    x_only = numeric_association(x, y, log_x=True, permutations=99)
+    assert x_only["n"] == 5
+    np.testing.assert_array_equal(x_only["points"].x, [0., 1., 2., 3., 4.])
+    np.testing.assert_array_equal(x_only["points"].y, y[2:])
+    both = numeric_association(x, y, log_x=True, log_y=True, permutations=99)
+    assert np.isclose(both["r2"], 1.)
+    np.testing.assert_allclose(both["points"].y, np.log10(y[2:]))
+
+
+def test_association_overlay_and_margins_preserved_in_preview_and_svg():
+    import json
+
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string("""
+import numpy as np
+import streamlit as st
+from scMM.file.data import CyESIData
+from scMM.i18n import localize
+from scMM.webapp import _association_ui, _state
+
+_state(st)
+if st.session_state.data is None:
+    x = np.r_[0., np.geomspace(.1, 100, 19)]
+    st.session_state.data = CyESIData(
+        np.column_stack([np.tile(x, 2), np.r_[x**2, 2*x**2], np.r_[x + 1, x + 3]]))
+    st.session_state.data.obs["condition"] = ["Day"] * 20 + ["Night"] * 20
+_association_ui(localize(st), st.session_state.data)
+""", default_timeout=30).run()
+    app.selectbox(key="association_mode").set_value("按 obs 分组比较").run()
+    app.selectbox(key="association_x_distribution").set_value("KDE")
+    app.selectbox(key="association_y_distribution").set_value("Histogram")
+    app.checkbox(key="association_log_x").check()
+    app.checkbox(key="association_log_y").check()
+    app.number_input(key="association_permutations").set_value(99).run()
+    next(button for button in app.button if button.label == "计算相关性与置换检验").click().run()
+    assert not app.exception and not app.error
+    result, skipped = app.session_state.association_result[2]
+    assert not skipped
+    assert {name: group["n"] for name, group in result.items()} == {"Day": 19, "Night": 19}
+    spec = json.loads(app.get("plotly_chart")[0].proto.spec)
+    assert spec["layout"]["xaxis2"]["type"] == spec["layout"]["yaxis2"]["type"] == "log"
+    assert spec["layout"]["xaxis"]["matches"] == "x2"
+    assert spec["layout"]["yaxis3"]["matches"] == "y2"
+    colors = {trace["meta"]: trace["marker"]["color"] for trace in spec["data"] if trace["type"] == "scattergl"}
+    assert len(set(colors.values())) == 2
+    assert all("Pearson r = " in trace["name"] and "R²" not in trace["name"]
+               for trace in spec["data"] if trace["type"] == "scattergl")
+    for fill in ("tozerox", "tozeroy"):
+        margins = [trace for trace in spec["data"] if trace.get("fill") == fill]
+        assert {trace["name"]: trace["line"]["color"] for trace in margins} == colors
+
+    app.checkbox(key="association_show_fit").uncheck().run()
+    assert app.session_state.association_result[2][0] is result
+    spec = json.loads(app.get("plotly_chart")[0].proto.spec)
+    assert not any(trace.get("name") == "OLS fit" or trace.get("fill") == "tonexty" for trace in spec["data"])
+    app.button(key="numeric_association_export_open").click().run()
+    assert app.text_input(key="numeric_association_xlabel").value == "feature · 0"
+    app.button(key="numeric_association_export_open").click()
+    app.button(key="numeric_association_preview").click().run()
+    assert not app.exception and not app.error
+    svg = app.session_state["numeric_association_matplotlib_preview"]["payload"]
+    assert b"<text" in svg and b"axes_3" in svg and b"Day" in svg and b"Night" in svg
+    assert b"OLS fit" not in svg and b"95% CI" not in svg
+    assert b"Pearson r = " in svg and "R²".encode("utf-8") not in svg
+
+    app.selectbox(key="association_mode").set_value("叠加多个变量对").run()
+    app.selectbox(key="association_x_1").set_value("feature · 1").run()
+    next(button for button in app.button if button.label == "计算相关性与置换检验").click().run()
+    assert not app.exception and not app.error
+    result, skipped = app.session_state.association_result[2]
+    assert not skipped and list(result) == ["feature · 1 vs feature · 0", "feature · 2 vs feature · 1"]
+    assert app.session_state.association_result[:2] == ("X variable", "Y variable")
 
 
 def test_differential_summary_fc_direction_and_thresholds():

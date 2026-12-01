@@ -115,6 +115,53 @@ def test_deisotope_preserves_matrix_and_maps_feature_ids():
     assert data.var['annotation_isotope'].dtype == np.uint8
 
 
+@pytest.mark.parametrize("use_sparse", [False, True])
+def test_deconvolution_merges_observed_isotopes_and_corrects_overlapping_series(tmp_path, use_sparse):
+    from math import comb
+    from scipy import sparse
+    from scMM.analysis.isotope_deconvolution import deconvolve_isotopes
+
+    p, spacing, two_h = .0109, 1.003355, 2.015650064
+    ratio = np.array([comb(40, k) * (p / (1 - p))**k for k in range(4)])
+    a = np.array([100., 170., 130., 240.])
+    b = np.array([2000., 1800., 3000., 2350.])
+    measured_c = np.array([500., 1000., 700., 20.])
+    matrix = np.column_stack([measured_c, b + a * ratio[2], a * ratio[1], a, b * ratio[1] + a * ratio[3]])
+    raw = sparse.csr_matrix(matrix) if use_sparse else matrix.copy()
+    var = pd.DataFrame({"mz": 760 + np.array([2 * two_h, two_h, spacing, 0., two_h + spacing])},
+                       index=["C", "B", "A1", "A", "B1"])
+    data = CyESIData(X=raw * 2, var=var, layers={"raw": raw})
+    deisotope_features(data, ppm_tol=3., carbon13_abundance=p)
+    assert data.var.loc["A1", "isotope_parent"] == "A"
+    assert data.var.loc["B1", "isotope_parent"] == "B"
+
+    layer, audit = deconvolve_isotopes(data, resolution=35000.)
+    output = data.layers[layer].toarray() if use_sparse else data.layers[layer]
+    move_b2 = np.minimum(b * ratio[2], measured_c)
+    expected = np.column_stack([
+        measured_c - move_b2, b * (1 + ratio[1]) + move_b2, np.zeros(len(a)),
+        a * ratio.sum(), np.zeros(len(a)),
+    ])
+    np.testing.assert_allclose(output, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(output.sum(axis=1), matrix.sum(axis=1))
+    assert set(zip(audit.source_feature, audit.overlap_feature, audit.isotope_order)) == {
+        ("A", "B", 2), ("A", "B1", 3), ("B", "C", 2),
+    }
+    assert audit.loc[audit.overlap_feature.eq("C"), "limited_cells"].item() == 1
+    np.testing.assert_array_equal(data.var.loc[["A", "B"], "isotope_estimated_carbons"], [40, 40])
+    np.testing.assert_allclose(data.X.toarray() if use_sparse else data.X, matrix * 2)
+    restored = CyESIData.read(data.save(tmp_path / "deconvolved.h5ad"))
+    assert len(restored.uns["annotation_isotope_deconvolution"]["overlaps"]) == 3
+    assert restored.uns["matrix_layers"][layer]["source"] == "raw"
+
+    resolved_layer, resolved = deconvolve_isotopes(data, resolution=2_000_000.)
+    assert resolved.empty
+    assert resolved_layer != layer
+    data.var.loc["A1", "annotation_isotope"] = 0
+    _, after_restore = deconvolve_isotopes(data, resolution=35000.)
+    assert not after_restore.source_feature.eq("A").any()
+
+
 def test_candidate_ranking_acceptance_export_and_h5ad(tmp_path):
     data, table = annotated(tmp_path)
     top = table.iloc[0]

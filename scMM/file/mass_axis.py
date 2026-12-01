@@ -10,6 +10,22 @@ from .io import extract_peaks
 from ..util.peak import filter_spectrum
 
 
+def cluster_mass_axes(axes, ppm_tolerance):
+    """Group nearby masses using the running median of each cluster."""
+    if not np.isfinite(ppm_tolerance) or ppm_tolerance < 0:
+        raise ValueError("Mass-axis merge tolerance must be finite and nonnegative.")
+    entries = sorted((float(mz), file, column) for file, axis in enumerate(axes)
+                     for column, mz in enumerate(axis))
+    clusters = []
+    for mz, file, column in entries:
+        center = float(np.median(clusters[-1]["mz"])) if clusters else 0.
+        if not clusters or (mz - center) / center * 1e6 > ppm_tolerance:
+            clusters.append({"mz": [], "members": []})
+        clusters[-1]["mz"].append(mz)
+        clusters[-1]["members"].append((file, column))
+    return clusters
+
+
 def mass_axis_csv(mz, intensity=None):
     columns = {"mz": mz}
     if intensity is not None:

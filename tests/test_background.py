@@ -149,3 +149,25 @@ def test_navigation_monitor_resumes_completed_task():
         assert any(header.value == "数据导入与 CyESI 峰提取" for header in app.header)
     finally:
         release.set()
+
+
+def test_terminal_paints_once_after_a_burst_of_workflow_updates():
+    from unittest.mock import Mock
+
+    from scMM.webapp import Terminal as UITerminal
+
+    task = dict(step="test", status="running", progress=0, message="running", substeps=[])
+    job = BackgroundJob(lambda progress: None, task_index=0)
+    state = State(background_job=job, tasks=[task], logs=[])
+    for i in range(1, 101):
+        job.events.put((i / 100., f"[workflow:reference_eic] Reference EIC: {i}/100"))
+
+    progress_slot, substep_slot, log_slot = Mock(), Mock(), Mock()
+    terminal = UITerminal(SimpleNamespace(session_state=state), progress_slot, substep_slot, log_slot)
+    _poll_background(terminal.st, terminal)
+
+    assert len(state.logs) == 100
+    assert task["workflow_nodes"] == {"reference_eic": 100}
+    progress_slot.progress.assert_called_once()
+    substep_slot.progress.assert_called_once()
+    log_slot.code.assert_called_once()

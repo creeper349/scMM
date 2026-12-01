@@ -12,21 +12,27 @@ def _loading_view(st, data, key, record, axes, labels):
 
     loadings = np.asarray(data.varm[record["matrices"]["loadings"]])
     available = np.isfinite(loadings[:, axes]).all(axis=1)
-    if not available.any():
+    obs_names = list(record.get("obs_predictor_names", ()))
+    if not available.any() and not obs_names:
         st.info("当前数据中没有参与拟合的特征可供绘制。")
         return
     features = data.var_names[available]
+    displayed = loadings[available]
     columns = list(dict.fromkeys(["feature_id", *data.var.columns.astype(str)]))
     left, right = st.columns(2)
     label_key = left.selectbox("载荷标注使用的 var", columns, key=f"loading_names_{key}")
-    count = len(features)
+    count = len(features) + len(obs_names)
     top = right.number_input("载荷标注数量" if len(axes) == 2 else "展示的特征数",
                              0 if len(axes) == 2 else 1, min(count, 100), min(count, 12),
                              key=f"loading_count_{key}_{len(axes)}")
     feature_labels = _var_labels(data, features, label_key)
-    figure = loading_figure(loadings[available][:, axes], feature_labels, features, labels, top=int(top))
+    if obs_names:
+        displayed = np.vstack([displayed, record["obs_predictor_loadings"]])
+        features = [*features, *obs_names]
+        feature_labels = [*feature_labels, *obs_names]
+    figure = loading_figure(displayed[:, axes], feature_labels, features, labels, top=int(top))
     _plotly_with_export(st, figure, f"loading_{_safe_filter_suffix(key, 'embedding')}")
-    table = pd.DataFrame(loadings[available], index=features, columns=record["components"])
+    table = pd.DataFrame(displayed, index=features, columns=record["components"])
     if label_key != "feature_id":
         table.insert(0, "label", feature_labels)
     st.download_button("下载载荷 CSV", table.to_csv(index_label="feature_id").encode("utf-8-sig"),

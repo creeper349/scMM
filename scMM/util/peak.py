@@ -118,6 +118,10 @@ def filter_spectrum(
 def _filter(data:np.ndarray, size:int = 10, filter = median_filter, **filter_kwargs):
     return filter(data, size = (size, 1), **filter_kwargs)
 
+
+DEFAULT_REFERENCE_NOISE_FLOOR = 1.0
+
+
 def find_cell_peaks(
     data: pd.DataFrame,
     reference_mz,
@@ -128,6 +132,8 @@ def find_cell_peaks(
     baseline_window: int = 51,
     cell_signal_threshold: float = 5.0,
     feature_snr_threshold: float = 3.0,
+    reference_snr_threshold: float | None = None,
+    reference_noise_floor: float = DEFAULT_REFERENCE_NOISE_FLOOR,
     noise_window: int = 51,
     max_zero_fraction: float = 0.9,
     dtype=np.float32,
@@ -141,18 +147,49 @@ def find_cell_peaks(
 ):
     """Extract cells using reference EICs and quantify features with true SNR.
 
-    Cell windows are detected from one or more reference EICs using a
-    signal-to-baseline ratio. reference_mode combines their masks by union or
-    intersection. Feature detection is deliberately different: local noise is
-    estimated from frames outside every detected cell, and a feature is retained
-    in a cell only when its baseline-corrected apex divided by that noise standard
-    deviation exceeds feature_snr_threshold.
+    Candidate windows are detected by reference-to-baseline ratios. A window
+    is confirmed when its reference peak or peaks meet both the ratio and
+    SNR criteria, combined by reference_mode. All candidates remain in cell_df.
+    The reference SNR threshold defaults to the feature SNR threshold.
+    Noise is estimated outside the candidate windows. The reference noise
+    floor is used for zero baselines and when reference noise is unavailable.
 
     With return_feature_diagnostics, feature_noise and feature_apex_frames
     cover all input feature columns, including those removed by zero filtering.
     Feature apex frames are zero-based row positions in data.
     """
-    del n_jobs
+    windows = detect_cell_windows(
+        data, reference_mz, reference_mode=reference_mode, ppm_tolerance=ppm_tolerance,
+        baseline_filter=baseline_filter, baseline_window=baseline_window,
+        cell_signal_threshold=cell_signal_threshold,
+        reference_snr_threshold=feature_snr_threshold if reference_snr_threshold is None else reference_snr_threshold,
+        reference_noise_floor=reference_noise_floor, noise_window=noise_window, dtype=dtype,
+        **filter_kwargs,
+    )
+    peaks = denoise_cell_features(
+        data, windows, reference_indices=windows["reference_indices"], baseline_filter=baseline_filter,
+        baseline_window=baseline_window, noise_window=noise_window, dtype=dtype,
+        feature_block_size=feature_block_size, return_full_baseline=return_full_baseline,
+        return_feature_diagnostics=return_feature_diagnostics, show_progress=show_progress,
+        progress_callback=progress_callback, **filter_kwargs,
+    )
+    return quantify_cell_features(data, windows, peaks, feature_snr_threshold, max_zero_fraction)
+
+
+def reference_matches(columns, references, ppm_tolerance):
+    masses = np.asarray(columns, dtype=np.float64)
+    indices = np.asarray([np.abs(masses - value).argmin() for value in references], dtype=np.int64)
+    errors = np.abs(masses[indices] - references) / references * 1e6
+    return indices, errors, errors <= ppm_tolerance
+
+
+def detect_cell_windows(
+    data, reference_mz, *, reference_mode="union", ppm_tolerance=10.0,
+    baseline_filter=median_filter, baseline_window=51, cell_signal_threshold=5.0,
+    reference_snr_threshold=3.0, reference_noise_floor=DEFAULT_REFERENCE_NOISE_FLOOR,
+    noise_window=51, dtype=np.float32, **filter_kwargs,
+):
+    """Find ratio-defined windows and confirm their reference peaks using local SNR."""
     output_dtype = np.dtype(dtype)
     if output_dtype.kind != "f":
         raise TypeError("dtype must be a floating-point dtype")
@@ -160,10 +197,12 @@ def find_cell_peaks(
         raise ValueError("reference_mode must be 'union' or 'intersection'")
     if not np.isfinite(ppm_tolerance) or ppm_tolerance <= 0:
         raise ValueError("ppm_tolerance must be a positive finite number")
-    if feature_block_size < 1 or baseline_window < 1 or noise_window < 2:
-        raise ValueError("window and block sizes must be positive")
-    if not 0 <= max_zero_fraction <= 1:
-        raise ValueError("max_zero_fraction must be between 0 and 1")
+    if baseline_window < 1 or noise_window < 2:
+        raise ValueError("baseline_window must be positive and noise_window at least 2")
+    if not np.isfinite(reference_noise_floor) or reference_noise_floor <= 0:
+        raise ValueError("reference_noise_floor must be a positive finite number")
+    if not np.isfinite(reference_snr_threshold) or reference_snr_threshold < 0:
+        raise ValueError("reference_snr_threshold must be finite and nonnegative")
 
     references = np.atleast_1d(reference_mz).astype(np.float64)
     if (
@@ -173,19 +212,10 @@ def find_cell_peaks(
     ):
         raise ValueError("reference_mz must contain at least one positive finite value")
 
-    X = data.to_numpy(dtype=output_dtype, copy=False)
     mz_values = np.asarray(data.columns, dtype=np.float64)
-    reference_indices = np.asarray(
-        [int(np.abs(mz_values - value).argmin()) for value in references],
-        dtype=np.int64,
-    )
+    reference_indices, ppm_errors, matched = reference_matches(mz_values, references, ppm_tolerance)
     matched_reference_mz = mz_values[reference_indices]
-    ppm_errors = (
-        np.abs(matched_reference_mz - references)
-        / np.abs(references)
-        * 1e6
-    )
-    missing = ppm_errors > float(ppm_tolerance)
+    missing = ~matched
     if np.any(missing):
         details = ", ".join(
             f"{requested:g} (nearest {matched:g}, {error:.3f} ppm)"
@@ -200,7 +230,8 @@ def find_cell_peaks(
             f"{float(ppm_tolerance):g} ppm: {details}"
         )
 
-    reference_signal = X[:, reference_indices]
+    reference_data = data.iloc[:, reference_indices]
+    reference_signal = reference_data.to_numpy(dtype=output_dtype, copy=False)
     reference_baseline = _filter(
         reference_signal,
         size=baseline_window,
@@ -208,7 +239,9 @@ def find_cell_peaks(
         **filter_kwargs,
     )
     eps = np.finfo(output_dtype).eps
-    reference_ratio = reference_signal / np.maximum(reference_baseline, eps)
+    ratio_denominator = np.where(reference_baseline == 0, reference_noise_floor,
+                                 np.maximum(reference_baseline, eps))
+    reference_ratio = reference_signal / ratio_denominator
     reference_masks = reference_ratio > float(cell_signal_threshold)
     cell_mask = (
         np.any(reference_masks, axis=1)
@@ -231,14 +264,53 @@ def find_cell_peaks(
         dtype=np.int64,
     )
     window_ranges = [(slc.start, slc.stop - 1) for slc in window_slices]
+    windows = {
+        "cell_mask": cell_mask, "labeled_mask": labeled_mask, "peak_frames": peak_frames,
+        "window_ranges": window_ranges, "reference_baseline": reference_baseline,
+        "reference_signal": reference_signal, "reference_ratio": reference_ratio,
+        "reference_indices": reference_indices, "reference_mz_matched": matched_reference_mz,
+        "reference_ppm_error": ppm_errors, "reference_noise_floor": float(reference_noise_floor),
+        "reference_snr_threshold": float(reference_snr_threshold),
+    }
+    ref_columns = np.arange(len(references))
+    peaks = denoise_cell_features(
+        reference_data, windows, reference_indices=ref_columns, baseline_filter=baseline_filter,
+        baseline_window=baseline_window, noise_window=noise_window, dtype=dtype,
+        show_progress=False, return_apex_frames=True, **filter_kwargs,
+    )
+    apex = peaks["feature_apex_frames"]
+    snr = peaks["snr"]
+    ref_passed = reference_masks[apex, ref_columns] & (snr > 0) & (snr >= reference_snr_threshold)
+    windows.update(reference_apex_frames=apex, reference_peak_snr=snr,
+                   reference_confirmed=ref_passed.any(axis=1) if reference_mode == "union" else ref_passed.all(axis=1))
+    return windows
 
-    _, n_features = X.shape
+
+def denoise_cell_features(
+    data, windows, *, reference_indices=(), baseline_filter=median_filter,
+    baseline_window=51, noise_window=51, dtype=np.float32, feature_block_size=256,
+    return_full_baseline=False, return_feature_diagnostics=False, return_apex_frames=False,
+    show_progress=True, progress_callback=None, **filter_kwargs,
+):
+    """Measure baseline-corrected apex heights and SNR in preselected cell windows."""
+    if feature_block_size < 1 or baseline_window < 1 or noise_window < 2:
+        raise ValueError("window and block sizes must be positive, with noise_window at least 2")
+    output_dtype = np.dtype(dtype)
+    eps = np.finfo(output_dtype).eps
+    X = data.to_numpy(dtype=output_dtype, copy=False)
+    n_features = X.shape[1]
+    cell_mask = windows["cell_mask"]
+    window_slices = [slice(start, stop + 1) for start, stop in windows["window_ranges"]]
+    n_cells = len(window_slices)
+    reference_indices = np.asarray(reference_indices, dtype=np.int64)
+    reference_noise_floor = windows["reference_noise_floor"]
     baseline_full = np.empty_like(X) if return_full_baseline else None
     noise_full = np.empty(X.shape, dtype=np.float64) if return_feature_diagnostics else None
-    apex_frames = np.empty((n_cells, n_features), dtype=np.int64) if return_feature_diagnostics else None
+    apex_frames = np.empty((n_cells, n_features), dtype=np.int64) if return_feature_diagnostics or return_apex_frames else None
     cell_matrix = np.zeros((n_cells, n_features), dtype=output_dtype)
-    feature_snr = np.zeros((n_cells, n_features), dtype=output_dtype)
+    feature_snr = np.zeros((n_cells, n_features), dtype=np.float64)
     non_cell = (~cell_mask).astype(np.float64)[:, None]
+    count = uniform_filter1d(non_cell, size=noise_window, axis=0, mode="constant", cval=0.0) * noise_window
 
     progress = tqdm(
         range(0, n_features, feature_block_size),
@@ -250,6 +322,7 @@ def find_cell_peaks(
     total_blocks = max(1, (n_features + feature_block_size - 1) // feature_block_size)
     for block_index, col_start in enumerate(progress):
         col_stop = min(col_start + feature_block_size, n_features)
+        local_refs = reference_indices[(reference_indices >= col_start) & (reference_indices < col_stop)] - col_start
         X_block = X[:, col_start:col_stop]
         baseline = _filter(
             X_block,
@@ -261,9 +334,6 @@ def find_cell_peaks(
         if baseline_full is not None:
             baseline_full[:, col_start:col_stop] = baseline
 
-        count = uniform_filter1d(
-            non_cell, size=noise_window, axis=0, mode="constant", cval=0.0
-        ) * noise_window
         sum_ = uniform_filter1d(
             residual * non_cell,
             size=noise_window,
@@ -290,6 +360,9 @@ def find_cell_peaks(
             global_noise = np.nanstd(background, axis=0, ddof=1)
         else:
             global_noise = np.nanstd(residual, axis=0)
+            global_noise[local_refs] = 0
+        ref_global_noise = global_noise[local_refs]
+        global_noise[local_refs] = np.where(ref_global_noise > eps, ref_global_noise, reference_noise_floor)
         global_noise = np.maximum(global_noise, eps)
         noise = np.where(
             (count > 1) & (noise > eps), noise, global_noise[None, :]
@@ -309,48 +382,43 @@ def find_cell_peaks(
                 apex_frames[cell_i, col_start:col_stop] = absolute_apex
             local_noise = noise[absolute_apex, feature_index]
             snr = corrected_apex / np.maximum(local_noise, eps)
-            detected = snr >= float(feature_snr_threshold)
-            cell_matrix[cell_i, col_start:col_stop] = np.where(
-                detected, corrected_apex, 0.0
-            ).astype(output_dtype, copy=False)
-            feature_snr[cell_i, col_start:col_stop] = snr.astype(
-                output_dtype, copy=False
-            )
+            cell_matrix[cell_i, col_start:col_stop] = corrected_apex
+            feature_snr[cell_i, col_start:col_stop] = snr
         if progress_callback is not None:
             progress_callback(
                 (block_index + 1) / total_blocks,
                 f"特征提取 block {block_index + 1}/{total_blocks}",
             )
 
-    if n_cells:
+    return {"intensity": cell_matrix, "snr": feature_snr, "baseline": baseline_full,
+            "feature_noise": noise_full, "feature_apex_frames": apex_frames}
+
+
+def quantify_cell_features(data, windows, peaks, feature_snr_threshold=3.0, max_zero_fraction=0.9):
+    """Apply feature SNR and zero-fraction thresholds to the measured cell peaks."""
+    if not 0 <= max_zero_fraction <= 1:
+        raise ValueError("max_zero_fraction must be between 0 and 1")
+    cell_matrix = np.where(peaks["snr"] >= float(feature_snr_threshold), peaks["intensity"], 0)
+    if len(cell_matrix):
         zero_fraction_values = np.mean(cell_matrix == 0, axis=0)
     else:
-        zero_fraction_values = np.ones(n_features, dtype=np.float64)
+        zero_fraction_values = np.ones(data.shape[1], dtype=np.float64)
     keep_mask = zero_fraction_values <= max_zero_fraction
     cell_df = pd.DataFrame(
         cell_matrix[:, keep_mask],
-        index=pd.RangeIndex(n_cells, name="cell"),
+        index=pd.RangeIndex(len(cell_matrix), name="cell"),
         columns=data.columns[keep_mask],
         copy=False,
     )
 
     result = {
+        **windows,
         "cell_df": cell_df,
-        "cell_mask": cell_mask,
-        "labeled_mask": labeled_mask,
-        "baseline": baseline_full,
-        "reference_baseline": reference_baseline,
-        "reference_signal": reference_signal,
-        "reference_ratio": reference_ratio,
-        "reference_indices": reference_indices,
-        "reference_mz_matched": matched_reference_mz,
-        "reference_ppm_error": ppm_errors,
-        "peak_frames": peak_frames,
-        "window_ranges": window_ranges,
-        "feature_snr": feature_snr[:, keep_mask],
+        "baseline": peaks["baseline"],
+        "feature_snr": peaks["snr"][:, keep_mask].astype(cell_matrix.dtype, copy=False),
         "zero_fraction": pd.Series(zero_fraction_values, index=data.columns),
         "kept_columns": pd.Series(keep_mask, index=data.columns),
     }
-    if return_feature_diagnostics:
-        result.update(feature_noise=noise_full, feature_apex_frames=apex_frames)
+    if peaks["feature_noise"] is not None:
+        result.update(feature_noise=peaks["feature_noise"], feature_apex_frames=peaks["feature_apex_frames"])
     return result

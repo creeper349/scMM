@@ -5,37 +5,59 @@ import plotly.graph_objects as go
 from plotly.colors import qualitative
 
 from scMM.file.eic import eic_trace
+from scMM.util.peak import DEFAULT_REFERENCE_NOISE_FLOOR
 
 
-def lockmass_controls(st, prefix):
+def reference_qc_controls(st, namespace, prefix):
+    from scMM.i18n import tr
+    from scMM.webapp import _parameter
+
+    a, b = st.columns(2)
+    value, help_text = _parameter(f"{namespace}.reference_snr", None)
+    snr = a.number_input("参考离子最低 SNR", min_value=0.0, value=None if value is None else float(value),
+                         placeholder=tr("沿用特征 SNR 阈值"), key=f"{prefix}_reference_snr", help=help_text)
+    value, help_text = _parameter(f"{namespace}.reference_noise_floor", DEFAULT_REFERENCE_NOISE_FLOOR)
+    floor = b.number_input("参考离子最小噪声", min_value=0.000001, value=float(value), format="%.6g",
+                           key=f"{prefix}_reference_noise_floor", help=help_text)
+    return snr, floor
+
+
+def lockmass_controls(st, prefix, *, settings=None, configured=False):
     from scMM.webapp import _parameter
 
     enabled, help_text = _parameter("lockmass.enabled", False)
+    if configured:
+        enabled = settings is not None
     if not st.checkbox("启用逐帧 lockmass 校正", value=enabled, help=help_text, key=f"{prefix}_enabled"):
         return None
-    st.caption("输入稳定背景离子的理论 m/z。细胞识别仍使用上方设置的 Reference m/z。")
-    settings = {}
+    st.caption("输入稳定背景离子的理论 m/z。")
+    values = {}
     columns = st.columns(3)
     for column, (field, label) in zip(columns, [
         ("mz", "通用背景离子 m/z"), ("positive_mz", "正离子模式背景 m/z"), ("negative_mz", "负离子模式背景 m/z"),
     ]):
         value, help_text = _parameter(f"lockmass.{field}", "")
-        settings[field] = column.text_input(label, value=str(value), help=help_text, key=f"{prefix}_{field}")
+        value = (settings or {}).get(field, value)
+        if isinstance(value, (tuple, list)):
+            value = ", ".join(map(str, value))
+        values[field] = column.text_input(label, value=str(value), help=help_text, key=f"{prefix}_{field}")
     columns = st.columns(4)
     for column, (field, label, low, default) in zip(columns, [
         ("search_ppm", "锁离子搜索半宽（ppm）", 0.01, 20.0), ("min_intensity", "锁离子最低强度", 0., 0.),
         ("min_hits", "每帧最少锁离子数", 1, 1), ("agreement_ppm", "锁离子间最大偏差（ppm）", 0., 3.),
     ]):
         value, help_text = _parameter(f"lockmass.{field}", default)
-        settings[field] = column.number_input(label, min_value=low, value=type(default)(value),
+        value = (settings or {}).get(field, value)
+        values[field] = column.number_input(label, min_value=low, value=type(default)(value),
                                               help=help_text, key=f"{prefix}_{field}")
-    return settings
+    return values
 
 
 def eic_figure(preview, traces, *, title="细胞提取 EIC", export_title="Cell extraction EIC", mark_cells=True):
     rt = np.asarray(preview["rt_seconds"]) / 60
     frames = np.asarray(preview["frame_id"])
     apex = np.asarray(preview["cell_apex"], dtype=bool) & mark_cells
+    confirmed = apex & preview.get("confirmed_apex", apex)
     window = np.asarray(preview["cell_window"], dtype=bool) & mark_cells
     edges = np.r_[rt[0], (rt[:-1] + rt[1:]) / 2, rt[-1]]
     bounds = np.flatnonzero(np.diff(np.r_[False, window, False])).reshape(-1, 2)
@@ -47,10 +69,11 @@ def eic_figure(preview, traces, *, title="细胞提取 EIC", export_title="Cell 
         hover = "RT %{x:.3f} min<br>Frame %{customdata}<br>%{y:.6g}<extra>%{meta}</extra>"
         figure.add_scatter(x=rt, y=y, mode="lines", line=dict(color=color), name=label, meta=label,
                            customdata=frames, hovertemplate=hover, showlegend=len(traces) > 1)
-        if apex.any():
-            figure.add_scatter(x=rt[apex], y=y[apex], mode="markers", customdata=frames[apex], meta=label,
-                               name="细胞帧", showlegend=i == 0, marker=dict(color=color, symbol="x", size=9),
-                               hovertemplate=hover)
+        for mask, name, marker_color in ((confirmed, "细胞帧", color), (apex & ~confirmed, "参考峰未达标", "#c46b24")):
+            if mask.any():
+                figure.add_scatter(x=rt[mask], y=y[mask], mode="markers", customdata=frames[mask], meta=label,
+                                   name=name, showlegend=i == 0, marker=dict(color=marker_color, symbol="x", size=9),
+                                   hovertemplate=hover)
     if len(spans):
         path = " ".join(f"M {a},0 L {a},1 L {b},1 L {b},0 Z" for a, b in spans)
         figure.add_shape(type="path", path=path, xref="x", yref="y domain", layer="below",
@@ -63,16 +86,18 @@ def eic_figure(preview, traces, *, title="细胞提取 EIC", export_title="Cell 
     return figure
 
 
-def chromatogram_figure(x, intensity, frames, marked, *, title, x_label):
+def chromatogram_figure(x, intensity, frames, marked, *, title, x_label, confirmed=None):
     x, intensity, frames = (np.asarray(values) for values in (x, intensity, frames))
     marked = np.asarray(marked, dtype=bool)
+    confirmed = marked if confirmed is None else marked & np.asarray(confirmed, dtype=bool)
     hover = "%{x:.6g}<br>Frame %{customdata}<br>%{y:.6g}<extra>%{fullData.name}</extra>"
     figure = go.Figure(go.Scatter(x=x, y=intensity, name=title, mode="lines", line=dict(color="#245c88"),
                                   customdata=frames, hovertemplate=hover, showlegend=False))
-    if marked.any():
-        figure.add_scatter(x=x[marked], y=intensity[marked], mode="markers", name="细胞帧",
-                           marker=dict(size=8, symbol="x", color="#263344"),
-                           customdata=frames[marked], hovertemplate=hover)
+    for mask, name, color in ((confirmed, "细胞帧", "#263344"), (marked & ~confirmed, "参考峰未达标", "#c46b24")):
+        if mask.any():
+            figure.add_scatter(x=x[mask], y=intensity[mask], mode="markers", name=name,
+                               marker=dict(size=8, symbol="x", color=color),
+                               customdata=frames[mask], hovertemplate=hover)
     figure.update_layout(title=title, xaxis_title=x_label, yaxis_title="信号强度", height=420)
     return figure
 
@@ -100,7 +125,12 @@ def processed_eic_panel(st, data, *, chromatogram=False):
             st.divider()
             return
     if not chromatogram and n:
-        st.caption("阴影为细胞检测窗口，叉号为写入结果的细胞帧。切换特征可查看同一帧上的强度。")
+        if "confirmed_apex" in preview:
+            n_confirmed = int(np.count_nonzero(preview["confirmed_apex"]))
+            st.caption(f"当前预览中有 {n_confirmed} 个事件通过参考离子判定，{n - n_confirmed} 个为低置信度候选。")
+            st.caption("阴影为候选窗口，橙色叉号为参考峰未达标的候选帧。")
+        else:
+            st.caption("阴影为细胞检测窗口，叉号为写入结果的细胞帧。切换特征可查看同一帧上的强度。")
     elif not chromatogram:
         st.info("首文件的有效采集时段内未检测到细胞。")
     key = st.selectbox("EIC 特征名称使用的 var 字段", ["feature_id", *[k for k in data.var if k != "feature_id"]],

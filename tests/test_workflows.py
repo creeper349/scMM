@@ -7,6 +7,7 @@ from scMM.workflows import ProcessingConfig, parse_reference_mz, run_processing
 
 def test_parse_reference_mz_and_config():
     assert parse_reference_mz("100.1, 200.2;300.3") == [100.1, 200.2, 300.3]
+    assert parse_reference_mz("893.5417，\n874.7863；760.5 734.6") == [893.5417, 874.7863, 760.5, 734.6]
     config = ProcessingConfig("input", "output.h5ad", [100.1])
     assert config.feature_strategy == "shared"
     assert (config.mz_min, config.mz_max) == (100.0, 1000.0)

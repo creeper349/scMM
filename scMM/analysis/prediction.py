@@ -76,11 +76,29 @@ def fit_validation_estimator(pipeline, X, y, *, groups, grid, scoring, cv, seed)
     return estimator.fit(X, y)
 
 
+def predictor_matrix(data, cells, positions, numeric_obs=(), categorical_obs=(), *, layer=None):
+    missing = [name for name in (*numeric_obs, *categorical_obs) if name not in data.obs]
+    if missing:
+        raise ValueError("Missing training obs columns: " + ", ".join(missing))
+    parts = []
+    if len(positions):
+        matrix = data.layers[layer] if layer else data.X
+        matrix = matrix[cells][:, positions]
+        parts.append(np.asarray(matrix.toarray() if hasattr(matrix, "toarray") else matrix, dtype=float))
+    for name in numeric_obs:
+        values = pd.to_numeric(data.obs.loc[cells, name], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        parts.append(np.where(np.isfinite(values), values, np.nan)[:, None])
+    for name in categorical_obs:
+        values = data.obs.loc[cells, name].astype("string").to_numpy(dtype=object, na_value=None)
+        parts.append(values[:, None])
+    return np.column_stack(parts)
+
+
 def fitted_bundle(analyzer):
     import sklearn
     from importlib.metadata import version
 
-    features = analyzer.feature_names
+    features = analyzer.input_feature_names
     metadata = {
         "format": "scmm-classifier-1",
         "model": analyzer.model_name_,
@@ -94,6 +112,9 @@ def fitted_bundle(analyzer):
     }
     if analyzer.feature_mz is not None:
         metadata["mz"] = analyzer.feature_mz
+    if analyzer.numeric_obs or analyzer.categorical_obs:
+        metadata.update(mass_features=analyzer.mass_features, numeric_obs=analyzer.numeric_obs,
+                        categorical_obs=analyzer.categorical_obs)
     pipeline = analyzer.model_
     if "smote" in pipeline.named_steps:
         from sklearn.pipeline import Pipeline
@@ -112,6 +133,7 @@ def load_model(content):
     from skops.io import get_untrusted_types, loads
 
     allowed = {
+        "numpy.dtype",
         "scMM.analysis.supervised.PLSDAClassifier",
         "sklearn.tree._tree.Tree",
         "sklearn.neighbors._kd_tree.KDTree",
@@ -131,7 +153,7 @@ def load_model(content):
 
 def predict_cells(bundle, data, *, layer=None, ppm=None):
     ids = pd.Index(data.var_names)
-    expected = pd.Index(bundle["features"])
+    expected = pd.Index(bundle.get("mass_features", bundle["features"]))
     if not ids.is_unique or not expected.is_unique:
         raise ValueError("Prediction requires unique feature IDs.")
     pos = ids.get_indexer(expected)
@@ -158,8 +180,8 @@ def predict_cells(bundle, data, *, layer=None, ppm=None):
     ):
         raise ValueError("Each training feature must match a distinct active feature.")
     cells = data.cell_keep_mask() if hasattr(data, "cell_keep_mask") else np.ones(data.n_obs, bool)
-    x = (data.layers[layer] if layer is not None else data.X)[cells][:, pos]
-    x = x.toarray() if hasattr(x, "toarray") else np.asarray(x)
+    x = predictor_matrix(data, cells, pos, bundle.get("numeric_obs", ()), bundle.get("categorical_obs", ()),
+                         layer=layer)
     model = bundle["pipeline"]
     index = data.obs_names[cells]
     probabilities = pd.DataFrame(

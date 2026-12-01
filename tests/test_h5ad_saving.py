@@ -76,7 +76,7 @@ page_data()
     assert app.text_input(key="processing_output_path").value == str(output / "my_result.h5ad")
     configurations = []
 
-    def process(config, *, progress_callback):
+    def process(config, *, progress_callback, workflow, workflow_assets):
         configurations.append(config)
         return example_data(), Path(config.output_path), None
 

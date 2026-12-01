@@ -6,6 +6,7 @@ import pandas as pd
 
 from .analysis import render_quality_report
 from .file.data import CyESIData
+from .util.peak import DEFAULT_REFERENCE_NOISE_FLOOR
 
 
 def _metadata_table(path):
@@ -34,6 +35,9 @@ def _process(args):
         "ppm_tol": args.ppm,
         "cell_signal_threshold": args.cell_threshold,
         "feature_snr_threshold": args.feature_snr,
+        "reference_snr_threshold": args.reference_snr,
+        "reference_noise_floor": args.reference_noise_floor,
+        "exclude_ms2": not args.include_ms2,
         "show_progress": not args.quiet,
         "msconvert_path": args.msconvert,
     }
@@ -115,6 +119,10 @@ def build_parser():
     process.add_argument("--lockmass-min-intensity", type=float, default=0.0)
     process.add_argument("--cell-threshold", type=float, default=5.0)
     process.add_argument("--feature-snr", type=float, default=3.0)
+    process.add_argument("--include-ms2", action="store_true", help="include MS2 frames alongside MS1 in processing")
+    process.add_argument("--reference-snr", type=float, help="reference peak SNR; defaults to --feature-snr")
+    process.add_argument("--reference-noise-floor", type=float, default=DEFAULT_REFERENCE_NOISE_FLOOR,
+                         help="reference intensity denominator for zero baselines or unavailable noise")
     process.add_argument(
         "--feature-strategy",
         choices=["shared", "independent"],

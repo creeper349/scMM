@@ -1,5 +1,6 @@
 """Select original spectral frames for processing without changing the source."""
 from pathlib import Path
+from math import ceil, floor
 
 
 def ranges_for_file(path, file_ranges=None, *, rt_range=None, frame_range=None):
@@ -45,13 +46,26 @@ def frame_extent(path):
     return {"frames": count, "rt_min": min(times), "rt_max": max(times)}
 
 
-def selected_frames(experiment, *, ms_level=1, rt_range=None, frame_range=None):
+def selected_frames(experiment, *, ms_level=1, include_ms2=False, rt_range=None, frame_range=None,
+                    frame_ids=None):
     """Yield original zero-based frame IDs and spectra, with inclusive bounds."""
     for name, bounds in [("保留时间", rt_range), ("帧序号", frame_range)]:
         if bounds is not None and (bounds[0] < 0 or bounds[1] < bounds[0]):
             raise ValueError(f"{name}范围应满足 0 ≤ 下限 ≤ 上限。")
-    for frame_id, spectrum in enumerate(experiment):
-        if (spectrum.getMSLevel() == ms_level
+    frames = enumerate(experiment) if not hasattr(experiment, "getSpectrum") else None
+    if hasattr(experiment, "getSpectrum"):
+        indices = range(experiment.getNrSpectra())
+        if frame_range is not None:
+            start, stop = frame_range
+            indices = indices[ceil(start):floor(stop) + 1]
+        if frame_ids is not None:
+            indices = sorted(frame for frame in frame_ids if frame in indices)
+        frames = ((int(frame), experiment.getSpectrum(int(frame))) for frame in indices)
+    for frame_id, spectrum in frames:
+        if frame_ids is not None and frame_id not in frame_ids:
+            continue
+        level = spectrum.getMSLevel()
+        if ((level == ms_level or (include_ms2 and level == 2))
                 and (rt_range is None or rt_range[0] <= spectrum.getRT() <= rt_range[1])
                 and (frame_range is None or frame_range[0] <= frame_id <= frame_range[1])):
             yield frame_id, spectrum

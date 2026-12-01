@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
+import re
 from pathlib import Path
 from typing import Callable
 
 import pandas as pd
 
+from .util.peak import DEFAULT_REFERENCE_NOISE_FLOOR
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -13,11 +16,13 @@ ProgressCallback = Callable[[float, str], None]
 def parse_reference_mz(text):
     values = [
         float(value.strip())
-        for value in str(text).replace(";", ",").split(",")
+        for value in re.split(r"[,;，；、\s]+", str(text))
         if value.strip()
     ]
     if not values:
         raise ValueError("At least one reference m/z is required")
+    if any(not isfinite(value) or value <= 0 for value in values):
+        raise ValueError("Reference m/z values must be positive and finite")
     return values
 
 
@@ -68,16 +73,20 @@ class ProcessingConfig:
     file_ranges: dict | None = None
     mass_axis: tuple | None = None
     lockmass: dict | None = None
+    reference_snr_threshold: float | None = None
+    reference_noise_floor: float = DEFAULT_REFERENCE_NOISE_FLOOR
+    exclude_ms2: bool = True
 
 
 def run_processing(
     config: ProcessingConfig,
     *,
     progress_callback: ProgressCallback | None = None,
+    workflow: dict | None = None,
+    workflow_assets: dict[str, bytes] | None = None,
 ):
     """Extract a CyESI dataset and report GUI-friendly progress."""
     from .analysis import render_quality_report
-    from .file.data import CyESIData
 
     def report(fraction, message):
         if progress_callback is not None:
@@ -91,7 +100,7 @@ def run_processing(
     mz_max = float(config.mz_max)
     if not (0 < mz_min < mz_max):
         raise ValueError("m/z range must satisfy 0 < mz_min < mz_max")
-    outside = [
+    outside = [] if workflow is not None else [
         float(value)
         for value in config.reference_mz
         if not mz_min < float(value) < mz_max
@@ -102,45 +111,15 @@ def run_processing(
             f"({mz_min:g}, {mz_max:g}); outside/boundary values: {outside}"
         )
     report(0.01, f"检查输入路径: {inputs}")
-    kwargs = {
-        "reference_mz": config.reference_mz,
-        "reference_mode": config.reference_mode,
-        "frame_metadata": list(config.frame_metadata),
-        "metadata_by_file": load_metadata_csv(config.metadata_path),
-        "ppm_tol": config.ppm_tol,
-        "mz_range": (mz_min, mz_max),
-        "resolution": config.resolution,
-        "resample_points_per_fwhm": config.resample_points_per_fwhm,
-        "ms_peak_snr_threshold": config.ms_peak_snr_threshold,
-        "prominence_ratio": config.prominence_ratio,
-        "distance": config.peak_distance,
-        "cell_signal_threshold": config.cell_threshold,
-        "feature_snr_threshold": config.feature_snr,
-        "baseline_window": config.baseline_window,
-        "noise_window": config.noise_window,
-        "max_zero_fraction": config.max_zero_fraction,
-        "feature_block_size": config.feature_block_size,
-        "msconvert_path": config.msconvert_path or None,
-        "rt_range": config.rt_range,
-        "frame_range": config.frame_range,
-        "file_ranges": config.file_ranges,
-        "progress_callback": lambda value, message: report(
-            0.05 + 0.8 * value, message
-        ),
-    }
-    if config.mass_axis is not None:
-        kwargs["mass_axis"] = config.mass_axis
-    if config.lockmass is not None:
-        kwargs["lockmass"] = config.lockmass
-    if source is None or (source.is_dir() and source.suffix.lower() != ".raw"):
-        data = CyESIData.load_from_directory(
-            inputs,
-            feature_strategy=config.feature_strategy,
-            feature_merge_ppm=config.feature_merge_ppm,
-            **kwargs,
-        )
+    batch = source is None or (source.is_dir() and source.suffix.lower() != ".raw")
+    metadata = load_metadata_csv(config.metadata_path)
+    extract_progress = lambda value, message: report(0.05 + 0.8 * value, message)
+    if workflow is not None:
+        from .file.graph_processing import run_processing_graph
+
+        data = run_processing_graph(config, workflow, workflow_assets or {}, metadata, extract_progress, batch=batch)
     else:
-        data = CyESIData.load_from_file(source, **kwargs)
+        data = _run_legacy_processing(config, batch, source, metadata, extract_progress)
     if config.rt_range is not None or config.frame_range is not None:
         data.uns.setdefault("processing", {}).update(
             frame_rt_range_seconds=list(config.rt_range or []),
@@ -155,9 +134,58 @@ def run_processing(
     report(0.88, "写入 H5AD 结果")
     output = data.save(config.output_path)
     qc_output = None
-    if config.create_qc:
+    create_qc = config.create_qc
+    if workflow is not None:
+        output_node = next(node for node in workflow["nodes"] if node["kind"] == "quantify")
+        create_qc = output_node.get("parameters", {}).get("create_qc", workflow.get("parameters", {}).get("create_qc", create_qc))
+    if create_qc:
         report(0.94, "生成质量控制 PDF")
         qc_output = output.with_name(f"{output.stem}_quality.pdf")
         render_quality_report(data, qc_output)
-    report(1.0, f"处理完成: {data.n_obs} cells × {data.n_vars} features")
+    confirmed = getattr(data, "uns", {}).get("processing", {}).get("n_reference_confirmed", data.n_obs)
+    report(1.0, f"处理完成: {confirmed}/{data.n_obs} 个候选事件通过参考离子判定 · {data.n_vars} 个特征")
     return data, output, qc_output
+
+
+def _run_legacy_processing(config, batch, source, metadata, progress_callback):
+    from .file.data import CyESIData
+
+    kwargs = {
+        "reference_mz": config.reference_mz,
+        "reference_mode": config.reference_mode,
+        "frame_metadata": list(config.frame_metadata),
+        "metadata_by_file": metadata,
+        "ppm_tol": config.ppm_tol,
+        "mz_range": (float(config.mz_min), float(config.mz_max)),
+        "resolution": config.resolution,
+        "resample_points_per_fwhm": config.resample_points_per_fwhm,
+        "ms_peak_snr_threshold": config.ms_peak_snr_threshold,
+        "prominence_ratio": config.prominence_ratio,
+        "distance": config.peak_distance,
+        "cell_signal_threshold": config.cell_threshold,
+        "feature_snr_threshold": config.feature_snr,
+        "reference_snr_threshold": config.reference_snr_threshold,
+        "reference_noise_floor": config.reference_noise_floor,
+        "exclude_ms2": config.exclude_ms2,
+        "baseline_window": config.baseline_window,
+        "noise_window": config.noise_window,
+        "max_zero_fraction": config.max_zero_fraction,
+        "feature_block_size": config.feature_block_size,
+        "msconvert_path": config.msconvert_path or None,
+        "rt_range": config.rt_range,
+        "frame_range": config.frame_range,
+        "file_ranges": config.file_ranges,
+        "progress_callback": progress_callback,
+    }
+    if config.mass_axis is not None:
+        kwargs["mass_axis"] = config.mass_axis
+    if config.lockmass is not None:
+        kwargs["lockmass"] = config.lockmass
+    if batch:
+        return CyESIData.load_from_directory(
+            config.input_path,
+            feature_strategy=config.feature_strategy,
+            feature_merge_ppm=config.feature_merge_ppm,
+            **kwargs,
+        )
+    return CyESIData.load_from_file(source, **kwargs)

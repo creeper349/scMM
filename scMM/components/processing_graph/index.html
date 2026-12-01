@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--text, #172337); font: 13px system-ui, sans-serif; }
+button { font: inherit; color: inherit; }
+#viewport { height: 318px; overflow: auto; border: 1px solid var(--border); border-radius: 10px;
+  background: radial-gradient(circle, var(--border) 1px, transparent 1px) 0 0 / 16px 16px var(--canvas); }
+#board { position: relative; min-width: 100%; min-height: 100%; }
+#wires { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.wire { fill: none; stroke: var(--wire); stroke-width: 2; }
+.moving { fill: none; stroke: var(--accent); stroke-width: 2; stroke-dasharray: 5 4; }
+.node { position: absolute; width: 152px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--card); box-shadow: 0 2px 6px #15253615; }
+.node.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.node.complete .heading { border-left: 3px solid #38a171; }
+.node.running .heading { border-left: 3px solid var(--accent); }
+.node progress { display: block; width: calc(100% - 14px); height: 9px; margin: 5px 7px; accent-color: var(--accent); }
+.node progress[hidden] { display: none; }
+.heading { display: block; width: 100%; min-height: 35px; border: 0; border-radius: 8px 8px 0 0;
+  padding: 6px 8px; background: var(--header); text-align: left; font-weight: 650; cursor: grab; touch-action: none; }
+.heading:active { cursor: grabbing; }
+.ports { padding: 4px 0; }
+.port { display: flex; align-items: center; gap: 5px; width: 100%; padding: 4px 7px; min-height: 24px;
+  border: 0; background: transparent; cursor: crosshair; text-align: left; font-size: 11px; }
+.port.output { justify-content: flex-end; }
+.port:hover, .port.pending, .port.compatible { background: var(--header); }
+.port.connected .dot, .port.pending .dot { background: var(--accent); }
+.port.incompatible { opacity: .4; }
+.dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--wire); flex: none; }
+.input .dot { margin-left: -12px; }
+.output .dot { margin-right: -12px; }
+.port:focus-visible, .heading:focus-visible { outline: 2px solid var(--accent); }
+#hint { min-height: 22px; padding-top: 6px; opacity: .78; }
+</style>
+</head>
+<body>
+<div id="viewport"><div id="board"><svg id="wires" aria-hidden="true"></svg><div id="nodes"></div></div></div>
+<div id="hint" aria-live="polite"></div>
+<script>
+(() => {
+const viewport = document.getElementById('viewport');
+const board = document.getElementById('board');
+const layer = document.getElementById('nodes');
+const wires = document.getElementById('wires');
+const hint = document.getElementById('hint');
+let data, pending = null, drag = null, cursor = null, lastRevision = null, lastLayout = null;
+const cards = new Map(), ports = new Map();
+
+function send(type, values = {}) {
+  parent.postMessage({isStreamlitMessage: true, type, ...values}, '*');
+}
+function action(type, detail) {
+  send('streamlit:setComponentValue', {dataType: 'json', value: {type, ...detail,
+    nonce: Date.now() + Math.random(), revision: data.revision}});
+}
+function line(x1, y1, x2, y2, kind) {
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  const bend = Math.max(35, Math.abs(x2 - x1) / 2);
+  path.setAttribute('class', kind);
+  path.setAttribute('d', `M ${x1} ${y1} C ${x1+bend} ${y1} ${x2-bend} ${y2} ${x2} ${y2}`);
+  wires.appendChild(path);
+}
+function portCenter(port) {
+  const point = port.querySelector('.dot').getBoundingClientRect(), rect = board.getBoundingClientRect();
+  return [point.left - rect.left + point.width / 2, point.top - rect.top + point.height / 2];
+}
+function redraw() {
+  wires.replaceChildren();
+  for (const wire of data.connections) {
+    const from = ports.get(`${wire.source}:out`), into = ports.get(`${wire.target}:${wire.port}`);
+    if (from && into) line(...portCenter(from), ...portCenter(into), 'wire');
+  }
+  if (pending && cursor && ports.has(`${pending.key}:out`))
+    line(...portCenter(ports.get(`${pending.key}:out`)), ...cursor, 'moving');
+}
+function sizeBoard() {
+  board.style.width = Math.max(viewport.clientWidth, ...[...cards.values()].map(card => card.offsetLeft + 178)) + 'px';
+  board.style.height = Math.max(viewport.clientHeight, ...[...cards.values()].map(card => card.offsetTop + card.offsetHeight + 16)) + 'px';
+  wires.setAttribute('width', board.offsetWidth);
+  wires.setAttribute('height', board.offsetHeight);
+}
+function highlight() {
+  for (const port of ports.values()) {
+    const d = port.dataset;
+    port.classList.toggle('pending', pending && d.port === 'out' && pending.key === d.key);
+    const input = pending && d.port !== 'out';
+    port.classList.toggle('compatible', input && pending.type === d.type && pending.key !== d.key);
+    port.classList.toggle('incompatible', input && (pending.type !== d.type || pending.key === d.key));
+  }
+  hint.textContent = data.readOnly ? '' : pending ? data.labels.choose : data.labels.hint;
+  redraw();
+}
+function connect(port) {
+  if (!port || !pending || port.dataset.type !== pending.type || pending.key === port.dataset.key) return false;
+  const source = pending.key;
+  pending = null;
+  cursor = null;
+  action('connect', {source, target: port.dataset.key, port: port.dataset.port});
+  highlight();
+  return true;
+}
+function addPort(container, node, name, type, caption, connected = false) {
+  const output = name === 'out';
+  const port = document.createElement('button'), dot = document.createElement('span');
+  port.type = 'button';
+  port.disabled = data.readOnly;
+  port.className = `port ${output ? 'output' : 'input'}${connected ? ' connected' : ''}`;
+  Object.assign(port.dataset, {key: node.id, port: name, type});
+  port.title = caption + (connected && !output ? ` · ${data.labels.disconnect}` : '');
+  dot.className = 'dot';
+  if (output) port.append(caption, dot); else port.append(dot, caption);
+  if (output) {
+    port.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      pending = {key: node.id, type};
+      highlight();
+    });
+    port.addEventListener('click', event => {
+      if (event.detail === 0) { pending = {key: node.id, type}; highlight(); }
+    });
+  } else {
+    port.addEventListener('click', () => {
+      if (pending) connect(port);
+      else if (connected) action('disconnect', {target: node.id, port: name});
+    });
+  }
+  ports.set(`${node.id}:${name}`, port);
+  container.append(port);
+}
+function updateProgress() {
+  for (const [key, card] of cards) {
+    const progress = data.progress[key];
+    const running = typeof progress === 'number' && progress < 100;
+    card.classList.toggle('complete', data.completed.includes(key) || progress === 100);
+    card.classList.toggle('running', running);
+    const meter = card.querySelector('progress');
+    if (meter) {
+      meter.hidden = !running;
+      if (running) meter.value = progress;
+    }
+  }
+}
+function render() {
+  cards.clear();
+  ports.clear();
+  layer.replaceChildren();
+  for (const node of data.nodes) {
+    const type = data.types[node.kind];
+    const card = document.createElement('section'), head = document.createElement('button'), body = document.createElement('div');
+    card.className = `node${node.id === data.selected ? ' selected' : ''}`;
+    card.style.left = `${node.x}px`;
+    card.style.top = `${node.y}px`;
+    head.className = 'heading';
+    head.type = 'button';
+    head.disabled = data.readOnly;
+    head.textContent = type.label;
+    head.title = node.id === 'reference_eic' ? data.labels.referenceEic : node.id === 'features' ? data.labels.featureEic : type.label;
+    if (node.id === 'reference_eic' || node.id === 'features') head.textContent = head.title;
+    head.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      drag = {key: node.id, card, x: card.offsetLeft, y: card.offsetTop, startX: event.clientX, startY: event.clientY};
+      head.setPointerCapture(event.pointerId);
+    });
+    head.addEventListener('click', event => { if (event.detail === 0) action('select', {key: node.id}); });
+    body.className = 'ports';
+    for (const [name, input] of Object.entries(type.inputs))
+      addPort(body, node, name, input.type, input.label, data.connections.some(wire => wire.target === node.id && wire.port === name));
+    if (type.output !== 'result') addPort(body, node, 'out', type.output, type.outputLabel,
+      data.connections.some(wire => wire.source === node.id));
+    card.append(head, body);
+    if (data.readOnly) {
+      const meter = document.createElement('progress');
+      meter.max = 100;
+      meter.setAttribute('aria-label', head.textContent);
+      card.append(meter);
+    }
+    layer.append(card);
+    cards.set(node.id, card);
+  }
+  sizeBoard();
+  updateProgress();
+  highlight();
+}
+document.addEventListener('pointermove', event => {
+  if (!data || (!drag && !pending)) return;
+  if (drag) {
+    const dx = event.clientX - drag.startX, dy = event.clientY - drag.startY;
+    if (Math.hypot(dx, dy) < 3 && !drag.moved) return;
+    drag.moved = true;
+    drag.card.style.left = Math.max(8, drag.x + dx) + 'px';
+    drag.card.style.top = Math.max(8, drag.y + dy) + 'px';
+    sizeBoard();
+  } else {
+    const rect = board.getBoundingClientRect();
+    cursor = [event.clientX - rect.left, event.clientY - rect.top];
+  }
+  redraw();
+});
+document.addEventListener('pointerup', event => {
+  if (drag) {
+    const {key, card, moved} = drag;
+    drag = null;
+    action(moved ? 'move' : 'select', {key, x: card.offsetLeft, y: card.offsetTop});
+  } else if (pending && event.target.closest('.input')) {
+    // Dragging from an output has no input click. A second click is handled by the port.
+    if (event.target.closest('.input') !== document.activeElement) connect(event.target.closest('.input'));
+  }
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') { pending = cursor = null; if (data) highlight(); }
+});
+window.addEventListener('resize', () => { if (data) { sizeBoard(); redraw(); } });
+window.addEventListener('message', event => {
+  if (event.source !== parent || event.data.type !== 'streamlit:render') return;
+  data = event.data.args;
+  const layout = JSON.stringify([data.revision, data.nodes, data.connections, data.types, data.labels, data.selected, event.data.theme]);
+  if (data.readOnly && layout === lastLayout) {
+    updateProgress();
+    return;
+  }
+  lastLayout = data.readOnly ? layout : null;
+  if (data.revision !== lastRevision) { pending = cursor = drag = null; lastRevision = data.revision; }
+  const root = document.documentElement.style, theme = event.data.theme || {};
+  const dark = theme.base === 'dark' || theme.backgroundColor === '#0e1117';
+  Object.entries({text: theme.textColor || '#172337', accent: '#4784db', wire: dark ? '#9bb4d7' : '#587da7',
+    border: dark ? '#435266' : '#c4d3e4', card: theme.backgroundColor || '#fff',
+    canvas: dark ? '#17202d' : '#f5f8fc', header: dark ? '#223449' : '#e6eff9'})
+    .forEach(([key, value]) => root.setProperty(`--${key}`, value));
+  render();
+  send('streamlit:setFrameHeight', {height: 347});
+});
+send('streamlit:componentReady', {apiVersion: 1});
+})();
+</script>
+</body>
+</html>

@@ -75,12 +75,12 @@ class PLSDAClassifier(ClassifierMixin, BaseEstimator):
 class SupervisedAnalyzer:
     """Leakage-aware classification, validation, ROC and SHAP analysis."""
 
-    def __init__(self, data, label_key, *, layer=None, random_state=42, estimators=None):
+    def __init__(self, data, label_key, *, layer=None, random_state=42, estimators=None,
+                 features=None, obs_features=()):
+        from .prediction import predictor_matrix
+
         if label_key not in data.obs:
             raise KeyError(f"{label_key!r} not found in data.obs")
-        matrix = data.layers[layer] if layer else data.X
-        if hasattr(matrix, "toarray"):
-            matrix = matrix.toarray()
         labels = data.obs[label_key]
         cell_keep = (
             data.cell_keep_mask()
@@ -97,14 +97,27 @@ class SupervisedAnalyzer:
         self.input_layer = str(layer or data.uns.get("active_layer", "X"))
         self.label_key = str(label_key)
         self.valid_mask = valid
-        self.X = np.asarray(matrix, dtype=float)[valid][:, feature_keep]
         self.y = labels.astype(str).to_numpy()[valid]
         self.obs_names = data.obs_names[valid]
-        self.feature_names = data.var_names[feature_keep].astype(str).tolist()
-        self.feature_positions = np.flatnonzero(feature_keep)
+        active = data.var_names[feature_keep].astype(str)
+        self.mass_features = active.tolist() if features is None else list(dict.fromkeys(map(str, features)))
+        self.feature_positions = data.var_names.get_indexer(self.mass_features)
+        if not set(self.mass_features) <= set(active):
+            raise ValueError("Select active spectral features.")
+        obs_features = list(dict.fromkeys(obs_features))
+        if label_key in obs_features or not set(obs_features) <= set(data.obs):
+            raise ValueError("Select existing obs predictors other than the target label.")
+        self.numeric_obs = [key for key in obs_features if pd.api.types.is_numeric_dtype(data.obs[key])]
+        self.categorical_obs = [key for key in obs_features if key not in self.numeric_obs]
+        self.input_feature_names = [*self.mass_features, *(f"obs · {key}" for key in self.numeric_obs + self.categorical_obs)]
+        if not self.input_feature_names:
+            raise ValueError("Select at least one spectral feature or obs predictor.")
+        self.feature_names = self.input_feature_names.copy()
+        self.X = predictor_matrix(data, valid, self.feature_positions, self.numeric_obs, self.categorical_obs,
+                                  layer=layer)
         self.feature_mz = None
-        if "mz" in data.var:
-            mz = pd.to_numeric(data.var.loc[feature_keep, "mz"], errors="coerce").to_numpy(dtype=float, copy=True)
+        if len(self.mass_features) and "mz" in data.var:
+            mz = pd.to_numeric(data.var["mz"].iloc[self.feature_positions], errors="coerce").to_numpy(dtype=float, copy=True)
             if np.isfinite(mz).all() and (mz > 0).all():
                 self.feature_mz = mz
         self.random_state = int(random_state)
@@ -145,6 +158,19 @@ class SupervisedAnalyzer:
     def build_pipeline(self, model="logistic", *, smote=False, model_params=None):
         estimator, needs_scale = self._estimator(model, model_params or {})
         steps = []
+        if self.numeric_obs or self.categorical_obs:
+            from sklearn.compose import ColumnTransformer
+            from sklearn.impute import SimpleImputer
+            from sklearn.preprocessing import OneHotEncoder
+
+            numeric_count = len(self.mass_features) + len(self.numeric_obs)
+            transforms = [
+                ("numeric", SimpleImputer(strategy="median", keep_empty_features=True), list(range(numeric_count))),
+                ("categorical", OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+                 list(range(numeric_count, len(self.input_feature_names)))),
+            ]
+            steps.append(("predictors", ColumnTransformer([item for item in transforms if item[2]],
+                                                          verbose_feature_names_out=False)))
         if needs_scale:
             steps.append(("scale", StandardScaler()))
         if smote:
@@ -234,6 +260,8 @@ class SupervisedAnalyzer:
         if progress:
             progress(.78, "Fitting final classifier")
         pipeline.fit(X_train, y_train)
+        if "predictors" in pipeline.named_steps:
+            self.feature_names = pipeline.named_steps["predictors"].get_feature_names_out(self.input_feature_names).tolist()
         self.has_holdout_ = bool(len(test))
         if self.has_holdout_:
             prediction = pipeline.predict(X_test)
@@ -439,7 +467,15 @@ class SupervisedAnalyzer:
             basis, method = "x_score_covariance", "PLS-DA"
             details.update(y_loadings=pls.y_loadings_,
                            extra_matrices={"weights": pls.x_weights_, "rotations": pls.x_rotations_})
-        store_linear_result(self.data, obsm_key, self.feature_positions, loadings, method=method,
+        n_mass = len(self.mass_features)
+        matrices = details.pop("extra_matrices", {})
+        if self.numeric_obs or self.categorical_obs:
+            details["obs_predictor_names"] = self.feature_names[n_mass:]
+            details["obs_predictor_loadings"] = loadings[n_mass:]
+            for name, values in matrices.items():
+                details[f"obs_predictor_{name}"] = values[n_mass:]
+        store_linear_result(self.data, obsm_key, self.feature_positions, loadings[:n_mass], method=method,
+                            extra_matrices={name: values[:n_mass] for name, values in matrices.items()},
                             eigenvalues=eig, eigenvalue_ratio=ratio, eigenvalue_basis=basis,
                             source_layer=self.input_layer, **details)
         plot_width = max(2, width)
@@ -538,15 +574,18 @@ class SupervisedAnalyzer:
             )
             explanation = explainer(transformed_samples)
         else:
+            use_transformed = "predictors" in self.model_.named_steps
+            explainer_input = transformed_background if use_transformed else background
+            sample_input = transformed_samples if use_transformed else samples
             explainer = shap.Explainer(
-                self.model_.predict_proba,
-                background,
+                estimator.predict_proba if use_transformed else self.model_.predict_proba,
+                explainer_input,
                 feature_names=self.feature_names,
                 output_names=self.classes_.astype(str).tolist(),
                 seed=seed,
             )
-            p = samples.shape[1]
-            explanation = explainer(samples, max_evals=2**p if p <= 10 else max(500, 2*p+1))
+            p = sample_input.shape[1]
+            explanation = explainer(sample_input, max_evals=2**p if p <= 10 else max(500, 2*p+1))
         self.shap_explanation_ = explanation
         self.shap_obs_names_ = self.test_obs_names_[sample_index]
         return explanation

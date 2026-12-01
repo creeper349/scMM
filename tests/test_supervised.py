@@ -23,6 +23,33 @@ def _classification_data():
     )
 
 
+def test_model_uses_selected_spectra_and_obs_and_roundtrips():
+    import pytest
+
+    from scMM.analysis.model_diagnostics import fitted_importance
+    from scMM.analysis.prediction import dump_model, fitted_bundle, load_model, predict_cells
+
+    data = _classification_data()
+    data.obs["ratio"] = np.asarray(data.X[:, 0] - data.X[:, 1], dtype=float)
+    data.obs.iloc[2, data.obs.columns.get_loc("ratio")] = np.nan
+    data.obs["batch"] = np.tile(["a", "b", "c"], 20)
+    analyzer = SupervisedAnalyzer(data, "group", features=["102", "101"], obs_features=["ratio", "batch"])
+    analyzer.evaluate("plsda", cv=3, test_size=.25)
+    assert analyzer.feature_names[:3] == ["102", "101", "obs · ratio"]
+    assert len(fitted_importance(analyzer)[1]) == 6
+    key, _ = analyzer.store_latent_scores()
+    record = data.uns[key + "_linear"]
+    assert record["obs_predictor_names"] == analyzer.feature_names[2:]
+    assert np.isnan(data.varm[record["matrices"]["loadings"]][0]).all()
+    bundle = load_model(dump_model(fitted_bundle(analyzer)))
+    external = data[:, ["101", "102"]].copy()
+    external.obs["batch"] = "unseen"
+    assert len(predict_cells(bundle, external, ppm=5)) == data.n_obs
+    external.obs.drop(columns="ratio", inplace=True)
+    with pytest.raises(ValueError, match="Missing training obs columns: ratio"):
+        predict_cells(bundle, external)
+
+
 def test_logistic_evaluation_and_roc():
     analyzer = SupervisedAnalyzer(_classification_data(), "group")
     result = analyzer.evaluate("logistic", cv=3, test_size=0.25)

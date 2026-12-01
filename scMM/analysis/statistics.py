@@ -67,11 +67,17 @@ def forest_effects(matrix, groups, control, levels, *, confidence=.95, log_offse
     return pd.concat(rows, ignore_index=True)
 
 
-def numeric_association(x, y, *, permutations=999, confidence=0.95, seed=42):
-    """OLS mean-response interval and two-sided permutation test of Pearson r."""
+def numeric_association(x, y, *, permutations=999, confidence=0.95, seed=42, log_x=False, log_y=False):
+    """Fit OLS and test Pearson r on the selected axis scales."""
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    finite = np.isfinite(x) & np.isfinite(y)
-    x, y = x[finite], y[finite]
+    keep = np.isfinite(x) & np.isfinite(y)
+    if log_x:
+        keep &= x > 0
+    if log_y:
+        keep &= y > 0
+    x, y = x[keep], y[keep]
+    x = np.log10(x) if log_x else x
+    y = np.log10(y) if log_y else y
     if len(x) < 3 or np.ptp(x) == 0 or np.ptp(y) == 0:
         raise ValueError("相关分析需要至少 3 个有效观测，且两个变量均有变化。")
     fit = stats.linregress(x, y)
@@ -95,6 +101,7 @@ def numeric_association(x, y, *, permutations=999, confidence=0.95, seed=42):
         "points": pd.DataFrame({"x": x, "y": y}),
         "line": pd.DataFrame({"x": grid, "fit": prediction, "lower": prediction - margin, "upper": prediction + margin}),
         "n": len(x),
+        "pearson_r": float(fit.rvalue),
         "r2": float(fit.rvalue ** 2),
         "permutation_p": (exceed + 1) / (int(permutations) + 1),
         "permutations": int(permutations),

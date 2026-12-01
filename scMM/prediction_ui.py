@@ -284,6 +284,9 @@ def prediction_panel(st, data, analyzer, terminal):
                 bundle["target"], bundle["input_layer"], len(bundle["features"])
             )
         )
+        predictor_keys = [*bundle.get("numeric_obs", []), *bundle.get("categorical_obs", [])]
+        if predictor_keys:
+            st.caption(f"预测所需的 obs 字段：{'、'.join(predictor_keys)}")
         target = st.radio("预测数据来源", ["当前数据", "外部 H5AD"], horizontal=True, key="ml_target")
         if target == "外部 H5AD":
             new = st.file_uploader("待预测 H5AD", type=["h5ad"], key="ml_external")
@@ -312,6 +315,7 @@ def prediction_panel(st, data, analyzer, terminal):
         by_mz = st.checkbox("允许按 m/z 对齐特征", value=has_mz, disabled=not has_mz, key="ml_match_mz")
         ppm = st.number_input("预测特征匹配 ppm", 0.01, 500.0, 5.0, key="ml_ppm") if by_mz else None
         model_identity = analyzer.model_ if source == "已训练模型" else bundle["pipeline"]
+        obs_values = target_data.obs.reindex(columns=predictor_keys)
         signature = (
             id(model_identity),
             id(target_data),
@@ -320,6 +324,7 @@ def prediction_panel(st, data, analyzer, terminal):
             ppm,
             np.packbits(target_data.cell_keep_mask()).tobytes(),
             np.packbits(target_data.feature_keep_mask()).tobytes(),
+            pd.util.hash_pandas_object(obs_values, index=False).to_numpy().tobytes() if predictor_keys else b"",
         )
         if st.button("预测细胞类别", key="ml_predict"):
             _execute(

@@ -31,6 +31,41 @@ def test_duplicate_mz_metadata_follows_retained_column_positions(max_zero_fracti
     assert data.layers["feature_snr"].shape == data.shape
 
 
+def test_reference_qc_preserves_low_confidence_candidates_for_review(tmp_path):
+    from scMM.eic_ui import eic_figure
+
+    values = np.zeros((41, 2), dtype=np.float32)
+    values[10, 0] = 12
+    values[20] = [24, 12]
+    values[30, 1] = 24
+    frame_ids = np.arange(50, 91)
+    signal = pd.DataFrame(values, columns=[100., 200.], index=frame_ids)
+    metadata = pd.DataFrame({"frame_id": frame_ids}, index=frame_ids)
+    settings = dict(reference_mz=[100., 200.], source_file="test.mzML", file_meta={}, dtype=np.float32,
+                    preview_rt=np.arange(len(values)), cell_signal_threshold=2, feature_snr_threshold=5,
+                    reference_noise_floor=4, show_progress=False)
+    data = CyESIData._from_aligned_frames(signal, metadata, reference_mode="union", **settings)
+    assert data.obs.frame_id.tolist() == [60, 70, 80]
+    assert data.obs.cell_keep_reference_snr.tolist() == [0, 1, 1]
+    assert data.obs.reference_status.tolist() == ["reference_peak_failed_qc", "confirmed", "confirmed"]
+    np.testing.assert_allclose(data.obs["reference_intensity_100"], [12, 24, 0])
+    np.testing.assert_allclose(data.obs["reference_peak_intensity_200"], [0, 12, 24])
+    np.testing.assert_allclose(data.obs["reference_peak_snr_100"], [3, 6, 0])
+    np.testing.assert_array_equal(data.X, [[0, 0], [24, 0], [0, 24]])
+    restored = CyESIData.read(data.save(tmp_path / "reference_qc.h5ad"))
+    assert restored.cell_keep_mask().tolist() == [False, True, True]
+    preview = restored.uns["eic_preview"]
+    figure = eic_figure(preview, [("Reference", [0])])
+    assert set(figure.data[1].customdata) == {70, 80}
+    assert list(figure.data[2].customdata) == [60]
+    restored.set_active_cell_filters([])
+    assert restored.cell_keep_mask().all()
+
+    intersection = CyESIData._from_aligned_frames(signal, metadata, reference_mode="intersection", **settings)
+    assert intersection.obs.frame_id.tolist() == [70]
+    assert not intersection.cell_keep_mask().any()
+
+
 def test_cyesidata_is_anndata_and_roundtrips_h5ad(tmp_path):
     data = CyESIData(
         X=np.asarray([[1.0, 0.0], [2.0, 3.0]], dtype=np.float32),

@@ -45,6 +45,9 @@ render_annotation_page()
     assert app.number_input(key='ann_carbon13').value == .01090012
     app.button(key='ann_deisotope').click().run()
     assert not app.exception
+    app.button(key='ann_deconvolve').click().run()
+    assert not app.exception and not app.error
+    assert "isotope_deconvolved" in app.session_state.data.layers
     next(b for b in app.button if b.label == '接受首选结果').click().run()
     assert not app.exception
     assert app.session_state.data.uns['annotation']['table']['accepted'].sum() == 1

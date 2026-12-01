@@ -119,7 +119,7 @@ def test_import_panel_passes_frame_selection_to_processing(tmp_path, monkeypatch
     write_source(source)
     configs = []
     def process(config, **kwargs):
-        configs.append(config)
+        configs.append((config, kwargs["workflow_assets"]))
         return CyESIData(X=np.ones((1, 1))), Path(config.output_path), None
     monkeypatch.setattr("scMM.workflows.run_processing", process)
     app = AppTest.from_string('''
@@ -138,14 +138,15 @@ page_data()
     next(w for w in app.radio if w.label == "裁剪方式").set_value("时间与帧序号").run()
     next(w for w in app.slider if w.label.startswith("保留时间")).set_value((.5, 2.))
     next(w for w in app.slider if w.label.startswith("保留原始帧")).set_value((2, 4))
-    app.selectbox(key="mass_axis_mode").set_value("上传 m/z 清单").run()
-    app.file_uploader(key="mass_axis_upload").set_value(("axis.csv", b"mz\n200\n", "text/csv")).run()
+    from test_processing_graph import load_mz_workflow
+
+    load_mz_workflow(app, b"mz\n200\n")
     next(b for b in app.button if b.label == "开始峰提取").click().run()
     assert not app.exception and not app.error
-    assert configs[0].file_ranges[str(source)]["frame_range"] == [2, 4]
-    assert configs[0].file_ranges[str(source)]["rt_range"] == [30., 120.]
-    np.testing.assert_array_equal(configs[0].mass_axis[0], [200.])
-    assert configs[0].mass_axis[1] is None
+    config, assets = configs[0]
+    assert config.file_ranges[str(source)]["frame_range"] == [2, 4]
+    assert config.file_ranges[str(source)]["rt_range"] == [30., 120.]
+    assert assets == {"candidates": b"mz\n200\n"}
     assert not any("裁剪输出" in w.label for w in app.text_input)
 
 

@@ -32,6 +32,7 @@ render_app()
     assert not app.exception
     mode = next(w for w in app.radio if w.label == '输入模式')
     mode.set_value(mode.options[1]).run()
+    app.selectbox(key="workflow_selected").set_value("features").run()
     ppm = next(w for w in app.number_input if w.label == '特征匹配 ppm')
     key = ppm.key
     ppm.set_value(18.).run()

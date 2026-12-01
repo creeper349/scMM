@@ -53,7 +53,7 @@ exclude = ["build*", "dist*", "packaging*", "tests*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-scMM = ["config/*.json", "locales/*.json", "file/*.ps1", "components/matrix_table/*.html", "components/annotation_table/*.html"]
+scMM = ["config/*.json", "locales/*.json", "file/*.ps1", "components/*/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
