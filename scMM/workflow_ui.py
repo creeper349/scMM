@@ -43,6 +43,7 @@ FIELDS = {
     "gaussian_sigma_fraction": ("Gaussian σ / 窗口半宽", "gaussian_sigma_fraction", .5, (.01, 10.)),
     "centroid_match": ("质心匹配规则", "centroid_match", "legacy_max", {
         "nearest": "每个目标取最近质心", "legacy_max": "峰分配给最近目标，再取最高峰"}),
+    "reuse_file_centroids": ("复用文件中的质心峰表", "reuse_file_centroids", False),
     "centroid_intensity_mode": ("质心峰强度", "centroid_intensity_mode", "apex", {"apex": "峰顶强度", "sum": "峰内强度之和"}),
 }
 ACQUISITION = {name: f"data.{name}" for name in ("mz_min", "mz_max", "resolution")}
@@ -263,7 +264,14 @@ def _inspector(st, graph, acquired, parameter):
             original["window_reduction"] = reduction
             fields = ["ppm_tol"] + (["gaussian_sigma_fraction"] if reduction == "gaussian" else [])
         else:
-            fields = ["ppm_tol", "centroid_match", "centroid_intensity_mode", "prominence_ratio", "peak_distance"]
+            match = _field(st, "centroid_match", original["centroid_match"], f"{key}_centroid_match", parameter)
+            original["centroid_match"] = match
+            if match == "nearest":
+                original["reuse_file_centroids"] = _field(
+                    st, "reuse_file_centroids", original["reuse_file_centroids"],
+                    f"{key}_reuse_file_centroids", parameter,
+                )
+            fields = ["ppm_tol", "centroid_intensity_mode", "prominence_ratio", "peak_distance"]
     if node["kind"] == "cells" and (source := reference_source(graph, selected)) is not None:
         fields.remove("reference_mz")
         st.caption(tr("参考 m/z 来自已连接的参考离子节点：{0}").format(_text(source["parameters"]["reference_mz"])))

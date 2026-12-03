@@ -15,7 +15,7 @@ NODE_TYPES = {
     "import_mz": ("导入 m/z 清单", "mz", {}, ()),
     "pick_mz": ("提取候选 m/z", "mz", {"spectrum": "spectrum"}, ("ms_peak_snr_threshold", "prominence_ratio", "peak_distance")),
     "merge_mz": ("合并候选 m/z", "mz", {"mz": "mz"}, ("feature_merge_ppm",)),
-    "eic": ("提取 EIC", "eic", {"frames": "frames", "mz": "mz"}, ("extraction_method", "ppm_tol", "window_reduction", "gaussian_sigma_fraction", "centroid_match", "centroid_intensity_mode", "prominence_ratio", "peak_distance")),
+    "eic": ("提取 EIC", "eic", {"frames": "frames", "mz": "mz"}, ("extraction_method", "ppm_tol", "window_reduction", "gaussian_sigma_fraction", "centroid_match", "reuse_file_centroids", "centroid_intensity_mode", "prominence_ratio", "peak_distance")),
     "cells": ("识别细胞脉冲", "cells", {"eic": "eic"}, ("reference_mz", "reference_mode", "cell_threshold", "reference_snr_threshold", "reference_noise_floor", "baseline_window", "noise_window")),
     "denoise": ("特征降噪", "peaks", {"eic": "eic", "cells": "cells"}, ("feature_snr", "baseline_window", "noise_window", "feature_block_size")),
     "quantify": ("定量并输出 H5AD", "result", {"peaks": "peaks"}, ("max_zero_fraction", "feature_merge_ppm", "frame_metadata", "create_qc")),
@@ -31,7 +31,7 @@ COMMON_PARAMETERS = (
     "reference_snr_threshold", "reference_noise_floor", "exclude_ms2", "lockmass",
 )
 EIC_DEFAULTS = {"extraction_method": "centroid", "window_reduction": "sum", "gaussian_sigma_fraction": 0.5,
-                "centroid_match": "legacy_max", "centroid_intensity_mode": "apex"}
+                "centroid_match": "legacy_max", "reuse_file_centroids": False, "centroid_intensity_mode": "apex"}
 
 
 WORKFLOW_TEMPLATES = {

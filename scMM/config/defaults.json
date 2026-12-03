@@ -30,6 +30,7 @@
     "data.mz_min": {"default": 100.0, "help": "进入叠加谱、寻峰和特征定量的 m/z 下限；应在 reference 峰外留出余量。"},
     "data.mz_max": {"default": 1000.0, "help": "进入叠加谱、寻峰和特征定量的 m/z 上限；应在 reference 峰外留出余量。"},
     "data.ppm": {"default": 10.0, "help": "将信号匹配到特征质量轴时允许的 ppm 偏差。"},
+    "data.reuse_file_centroids": {"default": false, "help": "优先使用文件提供的质心 m/z 和峰强度。缺少质心峰表的帧使用本节点的质心参数重新提峰。"},
     "data.merge_ppm": {"default": 10.0, "help": "独立质量轴模式下跨文件合并特征的 ppm 容差。"},
     "data.resolution": {"default": 35000.0, "help": "优先读取 MS1 采集元数据中的分辨率；未读取到时使用此默认值。多文件取最低值，可手动调整。"},
     "analysis.correlation_target": {"default": null, "help": "选择数值型 obs 或特征，计算它与全部有效特征的相关系数。"},

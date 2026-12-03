@@ -1,5 +1,6 @@
 """Execute a processing graph with the existing acquisition and peak kernels."""
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ from .data import CyESIData, _release_memory_to_os
 from .io import align_frame, extract_peaks, load_single_file, sum_spec
 from .lockmass import LockMassConfig, correction_factors, fit_lockmass, lockmass_metadata
 from .mass_axis import cluster_mass_axes, read_mass_axis
+from .thermo_raw import open_thermo_centroids
 from .trim import ranges_for_file
 from ..processing_graph import COMMON_PARAMETERS, EIC_DEFAULTS, NODE_TYPES, config_json, execution_order
 from ..util.peak import denoise_cell_features, detect_cell_windows, filter_spectrum, quantify_cell_features, reference_matches
@@ -196,17 +198,20 @@ class ProcessingRun:
             file_report = lambda fraction, message: report((i + fraction) / len(files), message)
             experiment, selection = self.source(path, frames, lambda fraction, message: file_report(.12 * fraction, message))
             target = traces.axis_for(path)
-            values, meta = align_frame(
-                experiment, target.mz, traces.ppm, resolution_200=frames.resolution,
-                prominence_ratio=params["prominence_ratio"], distance=params["peak_distance"],
-                extraction_method=params["extraction_method"], window_reduction=params["window_reduction"],
-                gaussian_sigma_fraction=params["gaussian_sigma_fraction"], centroid_match=params["centroid_match"],
-                centroid_intensity_mode=params["centroid_intensity_mode"],
-                collect_tic=self.save_preview and i == 0,
-                progress_callback=lambda value: file_report(.12 + .88 * value, path.name),
-                targeted=True,
-                **selection,
-            )
+            read_native = (params["reuse_file_centroids"] and params["extraction_method"] == "centroid"
+                           and params["centroid_match"] == "nearest" and path.suffix.lower() == ".raw")
+            with (open_thermo_centroids(path) if read_native else nullcontext()) as raw_centroid_peaks:
+                values, meta = align_frame(
+                    experiment, target.mz, traces.ppm, resolution_200=frames.resolution,
+                    prominence_ratio=params["prominence_ratio"], distance=params["peak_distance"],
+                    extraction_method=params["extraction_method"], window_reduction=params["window_reduction"],
+                    gaussian_sigma_fraction=params["gaussian_sigma_fraction"], centroid_match=params["centroid_match"],
+                    centroid_intensity_mode=params["centroid_intensity_mode"], raw_centroid_peaks=raw_centroid_peaks,
+                    collect_tic=self.save_preview and i == 0,
+                    progress_callback=lambda value: file_report(.12 + .88 * value, path.name),
+                    targeted=True,
+                    **selection,
+                )
             if len(files) > 1 and target.source != "reference":
                 destination = self.directory / f"{key}-{i}.npy"
                 np.save(destination, values.to_numpy(copy=False), allow_pickle=False)

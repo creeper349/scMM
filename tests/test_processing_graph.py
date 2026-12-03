@@ -118,6 +118,77 @@ def test_cell_first_sums_only_confirmed_frames_and_quantifies_against_full_backg
     assert result.uns["eic_preview"]["reference_columns"].size == 1
 
 
+def test_native_centroid_eic_uses_stored_peaks_and_falls_back(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from scMM.file import graph_processing
+    from scMM.processing_graph import EIC_DEFAULTS
+
+    path = tmp_path / "source.RAW"
+    experiment = oms.MSExperiment()
+    for scan_number, level in [(101, 1), (102, 2), (104, 1), (105, 1)]:
+        spec = spectrum([200.], [50.], scan_number, level=level)
+        spec.setMetaValue("thermo_scan_number", scan_number)
+        experiment.addSpectrum(spec)
+    calls = []
+
+    @contextmanager
+    def open_centroids(source):
+        assert source == path
+
+        def peaks(scan_number):
+            calls.append(scan_number)
+            if scan_number == 101:
+                # The nearest peak is weaker.
+                return np.array([200.0002, 200.0003]), np.array([17., 99.])
+            return None
+
+        yield peaks
+
+    monkeypatch.setattr(graph_processing, "open_thermo_centroids", open_centroids)
+    config = ProcessingConfig(str(path), tmp_path / "unused.h5ad", [200.], frame_range=(0, 2))
+    run = graph_processing.ProcessingRun(config, {}, tmp_path, save_preview=True, metadata=None)
+    frames = graph_processing.FrameSource([path], (198., 212.), 35000., True, None)
+    axis = graph_processing.MassAxis(np.array([200.]), "reference")
+    settings = {**EIC_DEFAULTS, "centroid_match": "nearest", "prominence_ratio": None, "peak_distance": 3}
+    run.current_path, run.experiment = path, experiment
+    settings["ppm_tol"] = 10.
+    baseline = run.eic(frames, axis, "reference", settings, lambda *_: None)
+    assert calls == []
+    settings["reuse_file_centroids"] = True
+    traces = run.eic(frames, axis, "reference", settings, lambda *_: None)
+    result = traces.read(path)
+    assert calls == [101, 104]
+    assert result.index.tolist() == [0, 2]
+    assert result.iloc[0, 0] == 17.
+    assert result.iloc[1, 0] == baseline.read(path).iloc[1, 0] > 0
+    pd.testing.assert_frame_equal(traces.metadata[path], baseline.metadata[path])
+
+
+def test_eic_editor_saves_native_centroid_option():
+    from streamlit.testing.v1 import AppTest
+
+    from scMM.processing_graph import read_workflow
+
+    app = AppTest.from_string("""
+import streamlit as st
+from scMM.webapp import _state, page_data
+_state(st)
+page_data()
+""", default_timeout=30).run()
+    app.radio[0].set_value(app.radio[0].options[1]).run()
+    app.selectbox(key="workflow_selected").set_value("features").run()
+    key = node_widget(app, "features", "reuse_file_centroids")
+    assert not any(box.key == key for box in app.checkbox)
+    app.selectbox(key=node_widget(app, "features", "centroid_match")).set_value("nearest").run()
+    assert not app.checkbox(key=key).value
+    app.checkbox(key=key).check().run()
+    graph = read_workflow(json.loads(config_json(app.session_state.workflow_graph)))
+    assert parameters_file(graph, {})["nodes"]["features"]["parameters"]["reuse_file_centroids"] is True
+    assert not app.exception
+
+
+
 def test_candidate_union_is_used_by_every_file(tmp_path):
     files = [tmp_path / "a.mzML", tmp_path / "b.mzML"]
     acquisition(files[0], drift=0)

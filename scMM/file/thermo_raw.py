@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 import os
 from pathlib import Path
@@ -60,8 +61,8 @@ def _timestamp(value) -> float:
         return float("nan")
 
 
-def load_thermo_raw(path: str, *, centroid_ms2=False):
-    """Read a Thermo RAW file scan by scan with Thermo RawFileReader."""
+@contextmanager
+def _open_thermo_raw(path):
     RawFileReaderAdapter, Device = _load_api()
     source = str(Path(path).resolve())
     raw_file = RawFileReaderAdapter.FileFactory(source)
@@ -72,6 +73,28 @@ def load_thermo_raw(path: str, *, centroid_ms2=False):
             raise RuntimeError(f"Thermo RAW file is still being acquired: {source}")
 
         raw_file.SelectInstrument(Device.MS, 1)
+        yield raw_file
+    finally:
+        raw_file.Dispose()
+
+
+@contextmanager
+def open_thermo_centroids(path):
+    """Provide each scan's native centroid peaks, if present."""
+    with _open_thermo_raw(path) as raw_file:
+        def peaks(scan_number):
+            stream = raw_file.GetCentroidStream(scan_number, False)
+            if stream is not None and stream.Length:
+                return (np.asarray(stream.Masses, dtype=np.float64),
+                        np.asarray(stream.Intensities, dtype=np.float32))
+            return None
+
+        yield peaks
+
+
+def load_thermo_raw(path: str, *, centroid_ms2=False):
+    """Read a Thermo RAW file scan by scan with Thermo RawFileReader."""
+    with _open_thermo_raw(path) as raw_file:
         instrument = raw_file.GetInstrumentData()
         first_scan = int(raw_file.RunHeaderEx.FirstSpectrum)
         last_scan = int(raw_file.RunHeaderEx.LastSpectrum)
@@ -136,8 +159,6 @@ def load_thermo_raw(path: str, *, centroid_ms2=False):
             "thermo_last_scan": last_scan,
         }
         return exp, metadata
-    finally:
-        raw_file.Dispose()
 
 
 def read_raw_acquisition_settings(path, max_scans=32):

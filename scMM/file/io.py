@@ -504,6 +504,7 @@ def align_frame(
         window_reduction="sum",
         gaussian_sigma_fraction=0.5,
         centroid_match="legacy_max",
+        raw_centroid_peaks=None,
         **kwargs
     ):
     """Align selected spectral frames to a target m/z list.
@@ -566,6 +567,8 @@ def align_frame(
             raise ValueError("Gaussian sigma must be positive and finite.")
     if extraction_method == "centroid" and centroid_match not in {"legacy_max", "nearest"}:
         raise ValueError(f"Unknown centroid matching rule: {centroid_match}")
+    if extraction_method != "centroid" or centroid_match != "nearest":
+        raw_centroid_peaks = None
 
     order = np.argsort(targets)
     targets_sorted = targets[order]
@@ -647,8 +650,15 @@ def align_frame(
                 X[row_idx] = _window_signal(mz, inten, targets, half_width, limits, window_reduction,
                                             gaussian_sigma_fraction, intensity_dtype)
             continue
-        if ((lockmass_factors is not None and is_centroid_scan(spec, resolution)) or
-                (centroid_match == "nearest" and spec.getType() == oms.SpectrumSettings.SpectrumType.CENTROID)):
+        stored_peaks = None
+        if raw_centroid_peaks is not None and spec.metaValueExists("thermo_scan_number"):
+            stored_peaks = raw_centroid_peaks(int(spec.getMetaValue("thermo_scan_number")))
+        if stored_peaks is not None:
+            mz, inten = stored_peaks
+            if divisor != 1.:
+                mz = mz / divisor
+        elif ((lockmass_factors is not None and is_centroid_scan(spec, resolution)) or
+              (centroid_match == "nearest" and spec.getType() == oms.SpectrumSettings.SpectrumType.CENTROID)):
             mz, inten = spec.get_peaks()
             if divisor != 1.:
                 mz = mz / divisor
