@@ -1950,6 +1950,7 @@
     "质心匹配规则": "Centroid matching rule",
     "每个目标取最近质心": "Nearest centroid per target",
     "复用文件中的质心峰表": "Reuse centroid peaks from the file",
+    "选择「质心匹配」和「每个目标取最近质心」后可启用。": "Select Centroid matching and Nearest centroid per target to enable this option.",
     "优先使用文件提供的质心 m/z 和峰强度。缺少质心峰表的帧使用本节点的质心参数重新提峰。": "Use the centroid m/z and intensities supplied by the file when available. Recalculate centroids for scans without a peak list using this node's settings.",
     "峰分配给最近目标，再取最高峰": "Assign each peak to its nearest target, then take the highest",
     "质心峰强度": "Centroid peak intensity",

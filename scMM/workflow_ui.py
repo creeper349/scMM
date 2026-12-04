@@ -66,7 +66,7 @@ def _text(value):
     return ", ".join(map(str, value)) if isinstance(value, (list, tuple)) else str(value)
 
 
-def _field(st, name, value, key, parameter, *, on_change=None):
+def _field(st, name, value, key, parameter, *, on_change=None, disabled=False):
     label, id_, fallback, *options = FIELDS[name]
     custom_help = {
         "extraction_method": "选择在原始采样点上做窗口提取、匹配峰质心，或在相邻 Profile 采样点之间线性插值。",
@@ -74,7 +74,7 @@ def _field(st, name, value, key, parameter, *, on_change=None):
         "centroid_match": "最近质心按目标独立选择。兼容规则先把峰分配给最近目标，同一目标命中多峰时取最高强度。",
     }
     help_text = parameter(f"data.{id_}", fallback, custom_help.get(name, ""))[1]
-    shared = {"key": key, "help": help_text, "on_change": on_change}
+    shared = {"key": key, "help": help_text, "on_change": on_change, "disabled": disabled}
     if isinstance(fallback, bool):
         return st.checkbox(label, value=bool(value), **shared)
     if name == "frame_metadata":
@@ -266,12 +266,14 @@ def _inspector(st, graph, acquired, parameter):
         else:
             match = _field(st, "centroid_match", original["centroid_match"], f"{key}_centroid_match", parameter)
             original["centroid_match"] = match
-            if match == "nearest":
-                original["reuse_file_centroids"] = _field(
-                    st, "reuse_file_centroids", original["reuse_file_centroids"],
-                    f"{key}_reuse_file_centroids", parameter,
-                )
             fields = ["ppm_tol", "centroid_intensity_mode", "prominence_ratio", "peak_distance"]
+        can_reuse = method == "centroid" and original["centroid_match"] == "nearest"
+        original["reuse_file_centroids"] = _field(
+            st, "reuse_file_centroids", original["reuse_file_centroids"],
+            f"{key}_reuse_file_centroids", parameter, disabled=not can_reuse,
+        )
+        if not can_reuse:
+            st.caption("选择「质心匹配」和「每个目标取最近质心」后可启用。")
     if node["kind"] == "cells" and (source := reference_source(graph, selected)) is not None:
         fields.remove("reference_mz")
         st.caption(tr("参考 m/z 来自已连接的参考离子节点：{0}").format(_text(source["parameters"]["reference_mz"])))

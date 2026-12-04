@@ -179,14 +179,20 @@ page_data()
     app.radio[0].set_value(app.radio[0].options[1]).run()
     app.selectbox(key="workflow_selected").set_value("features").run()
     key = node_widget(app, "features", "reuse_file_centroids")
-    assert not any(box.key == key for box in app.checkbox)
+    assert app.checkbox(key=key).proto.disabled
     app.selectbox(key=node_widget(app, "features", "centroid_match")).set_value("nearest").run()
+    assert not app.checkbox(key=key).proto.disabled
     assert not app.checkbox(key=key).value
     app.checkbox(key=key).check().run()
     graph = read_workflow(json.loads(config_json(app.session_state.workflow_graph)))
     assert parameters_file(graph, {})["nodes"]["features"]["parameters"]["reuse_file_centroids"] is True
+    method_key = node_widget(app, "features", "extraction_method")
+    app.selectbox(key=method_key).set_value("linear").run()
+    assert app.checkbox(key=key).proto.disabled
+    app.selectbox(key=method_key).set_value("centroid").run()
+    assert not app.checkbox(key=key).proto.disabled
+    assert app.checkbox(key=key).value
     assert not app.exception
-
 
 
 def test_candidate_union_is_used_by_every_file(tmp_path):
