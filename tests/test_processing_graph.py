@@ -569,6 +569,12 @@ def test_cell_logic_combines_windows_by_source_and_original_frame(tmp_path, oper
     assert result.uns["cell_window_logic"]["operator"] == operator
     assert result.obs["reference_peak_frame_id_200_a"].iloc[0] == 28
     assert result.obs["reference_peak_frame_id_210_b"].iloc[0] == 30
+    frames = [2] if operator == "AND" else [4, 3, 3]
+    assert result.obs["cell_window_frames"].tolist() == frames
+    np.testing.assert_allclose(result.obs["cell_window_duration_s"], frames)
+    widths = result.obs[["reference_peak_fwhm_s_200_a", "reference_peak_fwhm_s_210_b"]]
+    assert widths.notna().sum(axis=1).tolist() == ([2] if operator == "AND" else [2, 1, 1])
+    np.testing.assert_allclose(result.obs["cell_peak_fwhm_s"], widths.median(axis=1))
 
 
 def test_target_mass_operations_keep_scope_and_limit_group_span():

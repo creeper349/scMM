@@ -6,6 +6,8 @@
 | 0.3.0 | `SCMM-GUI-0.4.0-patch-from-0.3.0.zip` |
 | 0.2.0 | `SCMM-GUI-0.4.0-patch-from-0.2.0.zip` |
 
+如果已安装初次发布的 0.4.0，可使用最新的 `patch-from-0.3.0-fix` 补丁更新程序。重新处理原始质谱文件后生成的 H5AD 会包含峰宽质控字段。
+
 1. 关闭 SCMM 和启动终端。
 2. 将对应的补丁 ZIP 完整解压到旧版的程序目录，使 `apply_patch_旧版本.cmd` 与 `start_scmm.cmd` 同级。
 3. 双击 `apply_patch_旧版本.cmd`。补丁会备份旧程序和配置，并检查环境和依赖。安装缺少的依赖时需要联网。
@@ -19,5 +21,7 @@
 4. Run `start_scmm.cmd`. If dependency setup stops, address the reported error and run `setup_scmm.cmd` again.
 
 Previous code and configuration are in `.scmm-update-backups`. The patch reuses the installed environment and retains datasets and results stored outside the Python package directory. Merge any custom defaults from the backup into the new `scMM/config/defaults.json` as needed.
+
+Existing 0.4.0 installations can use the refreshed `patch-from-0.3.0-fix` package. Reprocess the source MS files to write the peak-width QC fields into an H5AD file.
 
 [GitHub Releases](https://github.com/creeper349/scMM/releases/tag/v0.4.0) · [Windows installation guide](INSTALL_SCMM_GUI.md)

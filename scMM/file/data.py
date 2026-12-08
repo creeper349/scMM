@@ -445,6 +445,7 @@ class CyESIData(AnnData):
         source_file,
         file_meta,
         dtype,
+        frame_rt=None,
         preview_rt=None,
         preview_tic=None,
         shared_preview=False,
@@ -457,6 +458,8 @@ class CyESIData(AnnData):
         debug_full_baseline = bool(
             preprocess_kwargs.pop("debug_full_baseline", False)
         )
+        if frame_rt is None:
+            frame_rt = frame_obs.get("rt", preview_rt)
         result = extraction_result
         if result is None:
             result = find_cell_peaks(
@@ -464,6 +467,7 @@ class CyESIData(AnnData):
                 reference_mz,
                 reference_mode=reference_mode,
                 dtype=dtype,
+                rt_seconds=frame_rt,
                 return_full_baseline=debug_hook is not None and debug_full_baseline,
                 progress_callback=progress_callback,
                 **preprocess_kwargs,
@@ -492,6 +496,19 @@ class CyESIData(AnnData):
         obs["cell_keep_reference_snr"] = confirmed.astype(np.uint8)
         obs["reference_status"] = pd.Categorical(np.where(confirmed, "confirmed", "reference_peak_failed_qc"))
 
+        starts, stops = np.asarray(result["window_ranges"], dtype=np.int64).reshape(-1, 2).T
+        obs["cell_window_frames"] = stops - starts + 1
+        duration = np.full(len(obs), np.nan)
+        if frame_rt is not None:
+            rt = np.asarray(frame_rt, dtype=float)
+            if len(rt) > 1 and np.isfinite(rt).all() and np.all(np.diff(rt) >= 0):
+                edges = np.r_[rt[0], (rt[:-1] + rt[1:]) / 2, rt[-1]]
+                span = edges[stops + 1] - edges[starts]
+                duration = np.where(span > 0, span, np.nan)
+        obs["cell_window_duration_s"] = duration
+        widths = result["reference_peak_fwhm_s"]
+        obs["cell_peak_fwhm_s"] = np.ma.median(np.ma.masked_invalid(widths), axis=1).filled(np.nan)
+
         labels = result.get("reference_labels")
         for i, matched_mz in enumerate(result["reference_mz_matched"]):
             label = f"{float(matched_mz):.6f}".rstrip("0").rstrip(".") if labels is None else labels[i]
@@ -512,6 +529,7 @@ class CyESIData(AnnData):
             obs[f"reference_peak_intensity_{label}"] = intensities
             obs[f"reference_peak_ratio_{label}"] = ratios
             obs[f"reference_peak_snr_{label}"] = result["reference_peak_snr"][:, i]
+            obs[f"reference_peak_fwhm_s_{label}"] = widths[:, i]
 
         cell_df = result["cell_df"].copy()
         cell_df.index = obs.index
@@ -704,6 +722,7 @@ class CyESIData(AnnData):
             source_file=file_path,
             file_meta=file_meta,
             dtype=dtype,
+            frame_rt=frame_meta.get("rt"),
             preview_rt=frame_meta.get("rt") if save_eic_preview else None,
             preview_tic=frame_meta.get("tic"),
             parallel_workers=parallel_workers,
@@ -942,6 +961,7 @@ class CyESIData(AnnData):
                     source_file=path,
                     file_meta=file_meta,
                     dtype=dtype,
+                    frame_rt=frame_meta.get("rt"),
                     preview_rt=frame_meta.get("rt") if save_eic_preview and file_index == 0 else None,
                     preview_tic=frame_meta.get("tic"),
                     shared_preview=True,

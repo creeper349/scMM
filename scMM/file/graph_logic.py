@@ -157,16 +157,19 @@ def combine_detections(branches, operation):
             if len(source):
                 chosen[i, j] = source[np.argmax(scores[j][entry["peak_frames"][source]])]
 
-    apex, snr, labels = [], [], []
+    apex, snr, fwhm, labels = [], [], [], []
     for j, (branch, entry) in enumerate(branches.items()):
         supported = chosen[:, j] >= 0
         n_refs = len(entry["reference_mz_matched"])
         ref_apex = np.full((len(windows), n_refs), -1, dtype=int)
         ref_snr = np.full((len(windows), n_refs), np.nan)
+        ref_fwhm = np.full((len(windows), n_refs), np.nan)
         ref_apex[supported] = entry["reference_apex_frames"][chosen[supported, j]]
         ref_snr[supported] = entry["reference_peak_snr"][chosen[supported, j]]
+        ref_fwhm[supported] = entry["reference_peak_fwhm_s"][chosen[supported, j]]
         apex.append(ref_apex)
         snr.append(ref_snr)
+        fwhm.append(ref_fwhm)
         labels.extend(f"{mass:.6f}".rstrip("0").rstrip(".") + f"_{branch}" for mass in entry["reference_mz_matched"])
 
     result = {key: np.concatenate([entry[key] for entry in entries], axis=-1)
@@ -177,6 +180,7 @@ def combine_detections(branches, operation):
         reference_confirmed=np.ones(len(windows), dtype=bool),
         noise_exclusion_mask=np.logical_or.reduce([entry.get("noise_exclusion_mask", entry["cell_mask"]) for entry in entries]),
         reference_apex_frames=np.column_stack(apex), reference_peak_snr=np.column_stack(snr),
+        reference_peak_fwhm_s=np.column_stack(fwhm),
         reference_indices=np.arange(len(labels)), reference_labels=labels,
         reference_snr_threshold=thresholds.pop() if len(thresholds) == 1 else None,
         reference_noise_floor=max(entry["reference_noise_floor"] for entry in entries),

@@ -125,7 +125,7 @@ def _exclude_low_reference_windows(detection):
     detection.update(labeled_mask=labels, cell_mask=labels > 0)
     detection["window_ranges"] = [window for window, retained in zip(detection["window_ranges"], keep) if retained]
     for key in ("peak_frames", "reference_confirmed", "reference_confirmed_before_height",
-                "reference_apex_frames", "reference_peak_snr"):
+                "reference_apex_frames", "reference_peak_snr", "reference_peak_fwhm_s"):
         detection[key] = detection[key][keep]
 
 
@@ -442,7 +442,7 @@ class ProcessingRun:
                 baseline_window=params["baseline_window"], noise_window=params["noise_window"],
                 cell_signal_threshold=params["cell_threshold"], reference_noise_floor=params["reference_noise_floor"],
                 reference_snr_threshold=params["feature_snr"] if threshold is None else threshold,
-                reference_min_height=minimum,
+                reference_min_height=minimum, rt_seconds=traces.metadata[path].get("rt"),
             )
             message = path.name
             if minimum is not None:
@@ -551,7 +551,7 @@ class ProcessingRun:
             obj = CyESIData._from_aligned_frames(
                 data, frame_obs, reference_mz=windows.reference_mz, reference_mode=windows.reference_mode,
                 source_file=path, file_meta=record, dtype=np.float32, extraction_result=quantified,
-                preview_rt=meta.get("rt") if preview else None, preview_tic=meta.get("tic"),
+                frame_rt=meta.get("rt"), preview_rt=meta.get("rt") if preview else None, preview_tic=meta.get("tic"),
                 shared_preview=batch and not independent,
                 reference_trace=windows.eic.read(path) if preview and windows.eic is not traces else None,
             )

@@ -100,6 +100,8 @@ Open **Lock Mass QC** on the preview page after extraction with lock mass enable
 
 Quality control includes detected-feature counts, original total intensities, per-file distributions, and pseudobulk comparisons. Cell and feature filters use reversible keep flags, with `1` for retained and `0` for ignored. Two-dimensional gating supports embedding coordinates, numeric cell metadata, feature intensities, and density colouring.
 
+Newly processed datasets report `cell_peak_fwhm_s`, the median of the measurable per-reference baseline-corrected EIC widths at half maximum. The `reference_peak_fwhm_s_<label>` columns hold the individual widths. `cell_window_frames` counts scans inside the detection window and `cell_window_duration_s` uses the acquisition times at its scan bin edges. A peak width without two observed half-height crossings is recorded as missing.
+
 Set the X and Y gate axes independently to linear or logarithmic scale. Apply an inclusive value range to a numeric `obs` field or an intensity feature to create an enabled, reversible cell filter. Under **Feature engineering**, choose inputs, enter a formula such as `v1/v2 * sqrt(v3)`, and save the result to `obs`. Undefined values are stored as missing. For supervised learning, select a subset of spectral features and optionally add numeric or categorical `obs` fields. Prediction data must contain the selected `obs` fields.
 
 ![Quality-control distributions](docs/images/quality-control.png)

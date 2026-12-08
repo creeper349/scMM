@@ -146,6 +146,7 @@ def find_cell_peaks(
     return_feature_diagnostics: bool = False,
     show_progress: bool = True,
     progress_callback=None,
+    rt_seconds=None,
     **filter_kwargs,
 ):
     """Extract cells using reference EICs and quantify features with true SNR.
@@ -167,6 +168,7 @@ def find_cell_peaks(
         cell_signal_threshold=cell_signal_threshold,
         reference_snr_threshold=feature_snr_threshold if reference_snr_threshold is None else reference_snr_threshold,
         reference_noise_floor=reference_noise_floor, noise_window=noise_window, dtype=dtype,
+        rt_seconds=rt_seconds,
         **filter_kwargs,
     )
     peaks = denoise_cell_features(
@@ -186,11 +188,44 @@ def reference_matches(columns, references, ppm_tolerance):
     return indices, errors, errors <= ppm_tolerance
 
 
+def _reference_fwhm_seconds(signal, baseline, windows, apex, above_ratio, rt_seconds):
+    """Interpolate crossings of half the baseline-corrected reference apex height."""
+    widths = np.full(apex.shape, np.nan)
+    if rt_seconds is None or not len(windows):
+        return widths
+    rt = np.asarray(rt_seconds, dtype=float)
+    if not np.isfinite(rt).all() or np.any(np.diff(rt) < 0):
+        return widths
+    residual = signal - baseline
+    for cell in range(len(windows)):
+        # Include the peak shoulders up to the neighbouring candidate windows.
+        lo = windows[cell - 1][1] + 1 if cell else 0
+        hi = windows[cell + 1][0] if cell + 1 < len(windows) else len(rt)
+        for ref in np.flatnonzero(above_ratio[cell]):
+            peak = apex[cell, ref]
+            trace = residual[:, ref]
+            half = trace[peak] / 2
+            if not np.isfinite(half) or half <= 0:
+                continue
+            left = np.flatnonzero(trace[lo:peak] <= half)
+            right = np.flatnonzero(trace[peak + 1:hi] <= half)
+            if not len(left) or not len(right):
+                continue
+            a, b = lo + left[-1], peak + 1 + right[0]
+            if not np.isfinite(trace[a:b + 1]).all():
+                continue
+            start = np.interp(half, trace[a:a + 2], rt[a:a + 2])
+            stop = np.interp(half, trace[b - 1:b + 1][::-1], rt[b - 1:b + 1][::-1])
+            if stop > start:
+                widths[cell, ref] = stop - start
+    return widths
+
+
 def detect_cell_windows(
     data, reference_mz, *, reference_mode="union", ppm_tolerance=10.0,
     baseline_filter=median_filter, baseline_window=51, cell_signal_threshold=5.0,
     reference_snr_threshold=3.0, reference_noise_floor=DEFAULT_REFERENCE_NOISE_FLOOR,
-    noise_window=51, dtype=np.float32, reference_min_height=None, **filter_kwargs,
+    noise_window=51, dtype=np.float32, reference_min_height=None, rt_seconds=None, **filter_kwargs,
 ):
     """Find ratio-defined windows and confirm their reference peaks using local SNR."""
     output_dtype = np.dtype(dtype)
@@ -283,9 +318,11 @@ def detect_cell_windows(
     )
     apex = peaks["feature_apex_frames"]
     snr = peaks["snr"]
-    ref_passed = reference_masks[apex, ref_columns] & (snr > 0) & (snr >= reference_snr_threshold)
+    above_ratio = reference_masks[apex, ref_columns]
+    ref_passed = above_ratio & (snr > 0) & (snr >= reference_snr_threshold)
     combine = np.any if reference_mode == "union" else np.all
-    windows.update(reference_apex_frames=apex, reference_peak_snr=snr)
+    widths = _reference_fwhm_seconds(reference_signal, reference_baseline, window_ranges, apex, above_ratio, rt_seconds)
+    windows.update(reference_apex_frames=apex, reference_peak_snr=snr, reference_peak_fwhm_s=widths)
     if reference_min_height is not None:
         windows["reference_confirmed_before_height"] = combine(ref_passed, axis=1)
         height = reference_signal[apex, ref_columns] - reference_baseline[apex, ref_columns]

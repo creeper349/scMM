@@ -29,6 +29,7 @@ def quality_metrics(data):
     numeric = [
         "total_intensity",
         "detected_features",
+        *[name for name in ("cell_peak_fwhm_s", "cell_window_frames", "cell_window_duration_s") if name in cell],
         *[name for name in cell.columns if name.startswith("reference_intensity_")],
     ]
     per_file = cell.groupby("source_file", observed=True)[numeric].agg(

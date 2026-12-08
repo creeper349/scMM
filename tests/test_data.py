@@ -29,6 +29,8 @@ def test_duplicate_mz_metadata_follows_retained_column_positions(max_zero_fracti
                                np.r_[np.zeros(907), 0.5, 1.0][:count])
     np.testing.assert_allclose(data.X[:, 907], [60, 0])
     assert data.layers["feature_snr"].shape == data.shape
+    assert data.obs["cell_window_frames"].tolist() == [3, 3]
+    assert data.obs[["cell_peak_fwhm_s", "cell_window_duration_s"]].isna().all().all()
 
 
 def test_reference_qc_preserves_low_confidence_candidates_for_review(tmp_path):
@@ -64,6 +66,32 @@ def test_reference_qc_preserves_low_confidence_candidates_for_review(tmp_path):
     intersection = CyESIData._from_aligned_frames(signal, metadata, reference_mode="intersection", **settings)
     assert intersection.obs.frame_id.tolist() == [70]
     assert not intersection.cell_keep_mask().any()
+
+
+def test_pulse_widths_are_measured_on_irregular_scan_times_and_saved(tmp_path):
+    from scMM.analysis import quality_metrics
+
+    values = np.full(37, 10., dtype=np.float32)
+    values[:2] += [60., 30.]
+    values[12:15] += [40., 100., 20.]
+    rt = np.r_[np.arange(12.), 20., 20.5, 22., np.arange(23., 45.)]
+    ids = np.arange(len(values)) * 2
+    spectra = pd.DataFrame({200.: values}, index=ids)
+    frame_obs = pd.DataFrame({"frame_id": ids}, index=ids)
+    data = CyESIData._from_aligned_frames(
+        spectra, frame_obs, frame_rt=rt, reference_mz=200., reference_mode="union",
+        source_file="width.mzML", file_meta={}, dtype=np.float32, baseline_window=11,
+        cell_signal_threshold=5., reference_snr_threshold=0., feature_snr_threshold=0., show_progress=False,
+    )
+    restored = CyESIData.read(data.save(tmp_path / "widths.h5ad"))
+    assert restored.obs["frame_id"].tolist() == [0, 26]
+    assert restored.obs["cell_window_frames"].tolist() == [1, 1]
+    np.testing.assert_allclose(restored.obs["cell_window_duration_s"], [.5, 1.])
+    expected = [np.nan, 21.4375 - (20. + .5 / 6)]
+    for column in ("cell_peak_fwhm_s", "reference_peak_fwhm_s_200"):
+        np.testing.assert_allclose(restored.obs[column], expected)
+    assert quality_metrics(restored)["file"]["cell_peak_fwhm_s", "count"].iloc[0] == 1
+    assert "eic_preview" not in restored.uns
 
 
 def test_cyesidata_is_anndata_and_roundtrips_h5ad(tmp_path):
