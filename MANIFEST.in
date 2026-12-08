@@ -6,5 +6,5 @@ global-exclude *.py[cod]
 recursive-include scMM/config *.json
 recursive-include scMM/locales *.json
 recursive-include scMM/file *.ps1
-recursive-include scMM/components *.html
+recursive-include scMM/components *.html *.js LICENSE*
 recursive-include docs/images *.png

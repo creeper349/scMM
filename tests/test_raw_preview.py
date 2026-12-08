@@ -13,6 +13,7 @@ def _write_mzml(path):
     for index in range(3):
         spectrum = oms.MSSpectrum()
         spectrum.setMSLevel(1)
+        spectrum.setType(oms.SpectrumSettings.SpectrumType.CENTROID)
         spectrum.setRT(float(index) * 0.5)
         spectrum.set_peaks(
             (
@@ -76,7 +77,7 @@ from scMM.webapp import _state, page_preview
 _state(st)
 page_preview()
 """, default_timeout=30).run()
-    app.text_input(key="preview_path").set_value(str(path))
+    app.text_input(key="preview_path").set_value(str(path)).run()
     app.text_input(key="preview_references").set_value("100,200")
     next(button for button in app.button if button.label == "读取 TIC / EIC").click().run()
     assert not app.exception and not app.error
@@ -86,6 +87,17 @@ page_preview()
     ranges = {layout["title"]["text"]: layout["yaxis"]["range"] for layout in layouts}
     assert ranges["EIC · m/z 100"][1] < 4
     assert ranges["EIC · m/z 200"][1] > 30
+
+    app.checkbox(key="preview_custom_eic").check().run()
+    assert app.selectbox(key="preview_eic_extraction_method").value == "centroid"
+    assert app.checkbox(key="preview_eic_reuse_file_centroids").value
+    app.selectbox(key="preview_eic_extraction_method").set_value("window").run()
+    app.selectbox(key="preview_eic_window_reduction").set_value("max").run()
+    next(button for button in app.button if button.label == "读取 TIC / EIC").click().run()
+    assert not app.exception and not app.error
+    settings = dict(app.session_state.preview_chrom[0][-1])
+    assert settings["extraction_method"] == "window"
+    assert settings["window_reduction"] == "max"
 
 
 def test_ms1_preview_resolves_cell_id_to_its_source_and_original_frame(tmp_path):

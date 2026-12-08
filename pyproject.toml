@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scMM"
-version = "0.3.0.post1"
+version = "0.4.0"
 description = "CyESI single-cell mass-spectrometry data processing"
 requires-python = ">=3.10"
 authors = [
@@ -53,7 +53,7 @@ exclude = ["build*", "dist*", "packaging*", "tests*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-scMM = ["config/*.json", "locales/*.json", "file/*.ps1", "components/*/*.html"]
+scMM = ["config/*.json", "locales/*.json", "file/*.ps1", "components/*/*.html", "components/*/*.js", "components/*/LICENSE*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

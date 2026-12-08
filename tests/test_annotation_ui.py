@@ -1,4 +1,11 @@
+import json
+
 from streamlit.testing.v1 import AppTest
+
+
+def _spectrum_components(app):
+    return [component for component in app.get("component_instance")
+            if component.proto.component_name.endswith(".scmm_annotation_spectrum")]
 
 
 def _edit_field_mapping(app, key, edits):
@@ -56,6 +63,10 @@ render_annotation_page()
     next(b for b in app.button if b.label == '导出注释表格').click().run()
     assert not app.exception
     assert len(app.get('download_button')) == 1
+    app.button(key='ann_prm_open').click().run()
+    assert not app.exception
+    assert app.selectbox(key='ann_prm_model').value == 'q_exactive'
+    assert app.get('download_button')
     app.session_state.ann_mirror = 'a0'
     app.run()
     assert not app.exception
@@ -73,6 +84,54 @@ render_annotation_page()
     app.run()
     assert not app.exception
     assert app.session_state.ann_spectrum_feature == 'f1'
+
+
+def test_annotation_reuses_saved_spectra_and_shows_deconvolution_without_raw_files():
+    script = '''
+import numpy as np
+import pandas as pd
+import streamlit as st
+from scMM.webapp import _state
+from scMM.file.data import CyESIData
+from scMM.annotation_ui import render_annotation_page
+_state(st)
+if st.session_state.data is None:
+    raw = np.array([[10., 4.], [12., 6.]])
+    data = CyESIData(X=raw, layers={"raw": raw, "corrected": raw + [1., -1.]},
+                     var=pd.DataFrame({"mz": [760., 762.]}, index=["parent", "overlap"]))
+    data.uns["annotation_isotope_deconvolution"] = {"layer": "corrected", "merged_children": 0,
+        "overlap_count": 1, "ambiguous_orders": 0,
+        "overlaps": pd.DataFrame({"source_feature": ["parent"], "overlap_feature": ["overlap"]})}
+    grid = np.linspace(759., 763., 801)
+    data.uns["summed_spectra"] = {"first": {"mz": grid, "intensity": np.ones_like(grid)},
+                                 "second": {"mz": grid, "intensity": np.full_like(grid, 2.)}}
+    st.session_state.data = data
+render_annotation_page()
+'''
+    app = AppTest.from_string(script, default_timeout=30).run()
+    assert not app.exception
+    data = app.session_state.data
+    source_key = f"ann_saved_spectrum_{id(data)}"
+    assert app.selectbox(key=source_key).options == ["first", "second"]
+    assert len(_spectrum_components(app)) == 1
+    assert any(plot.proto.id.endswith("-annotation_isotope_deconvolution_plotly") for plot in app.get("plotly_chart"))
+    assert not any(button.key == "ann_cell_sum" for button in app.button)
+    app.selectbox(key=source_key).set_value("second").run()
+    assert not app.exception and app.selectbox(key=source_key).value == "second"
+    app.session_state[f"ann_spectrum_plot_{id(data)}"] = {"mz": 762.001, "event_id": "profile-peak"}
+    app.run()
+    assert app.selectbox(key="ann_spectrum_feature").value == "overlap"
+    assert "762.000000" in json.loads(_spectrum_components(app)[0].proto.json_args)["chart"]
+    app.session_state[f"ann_spectrum_plot_{id(data)}"] = {"mz": 761., "event_id": "no-feature"}
+    app.run()
+    assert app.selectbox(key="ann_spectrum_feature").value == "overlap"
+    assert any("没有对应的特征" in caption.value for caption in app.caption)
+
+    data.uns["workflow_preview"] = {"old-node": data.uns.pop("summed_spectra")["first"]}
+    app.run()
+    assert not app.exception
+    assert app.selectbox(key=source_key).value == "old-node"
+    assert any("降采样" in caption.value for caption in app.caption)
 
 
 def test_multiple_ms1_and_msms_libraries_run_together(tmp_path):
@@ -196,18 +255,18 @@ render_annotation_page()
     assert cache['cells'] == ['b0','b2']
     assert [record['source_file'] for record in cache['sources']] == ['b.mzML']
     assert cache['sources'][0]['frame_ids'] == [0,2]
-    assert len(app.get('iframe')) == 1
+    assert len(_spectrum_components(app)) == 1
     app.selectbox(key='ann_spectrum_feature').set_value('isotope').run()
     assert not app.exception
     assert app.session_state.ann_cell_spectrum is cache
-    assert 'isotope' in app.get('iframe')[0].proto.srcdoc
+    assert 'isotope' in json.loads(_spectrum_components(app)[0].proto.json_args)["chart"]
     app.session_state.data.set_cell_filter('qc', np.array([True,True,False,True]))
     app.run()
     assert not app.exception
-    assert len(app.get('iframe')) == 0
+    assert len(_spectrum_components(app)) == 0
     app.multiselect(key='ann_spectrum_sources').set_value(['a.mzML']).run()
     assert not app.exception
-    assert len(app.get('iframe')) == 0
+    assert len(_spectrum_components(app)) == 0
     app.button(key='ann_cell_sum').click().run()
     assert app.session_state.ann_cell_spectrum['cells'] == ['a0','a2']
     from scMM.analysis.annotation import annotate_features
@@ -225,12 +284,12 @@ render_annotation_page()
     assert not app.exception
     assert app.selectbox(key='ann_spectrum_feature').value == 'isotope'
     assert app.session_state.ann_cell_spectrum is cache
-    import json
     elements = list(app.tabs[3])
     table_position = next(i for i, element in enumerate(elements)
                           if element.type == 'component_instance' and 'scmm_annotation_table' in element.proto.component_name)
     spectrum_position = next(i for i, element in enumerate(elements)
-                             if element.type == 'iframe' and 'Cell-frame MS1 spectrum' in element.proto.srcdoc)
+                             if element.type == 'component_instance' and
+                             'scmm_annotation_spectrum' in element.proto.component_name)
     pie_position = next(i for i, element in enumerate(elements)
                         if element.type == 'plotly_chart' and json.loads(element.proto.spec)['data'][0]['type'] == 'pie')
     parameter_keys = {'ann_spectrum_sources', 'ann_cell_count', 'ann_cell_seed', 'ann_cell_active',
@@ -240,6 +299,15 @@ render_annotation_page()
     assert len(parameter_positions) == len(parameter_keys)
     assert table_position < spectrum_position < min(parameter_positions)
     assert max(parameter_positions) < pie_position
+    app.session_state[f'ann_spectrum_plot_{id(app.session_state.data)}'] = {
+        'mz': 100., 'feature_id': 'parent', 'event_id': 'spectrum-marker'}
+    app.run()
+    assert not app.exception
+    assert app.selectbox(key='ann_spectrum_feature').value == 'parent'
+    annotation = next(c for c in app.get('component_instance') if c.proto.component_name.endswith('.scmm_annotation_table'))
+    table_args = json.loads(annotation.proto.json_args)
+    assert table_args['selected_feature'] == 'parent'
+    assert table_args['scroll_to'] == int(table['feature_id'].tolist().index('parent'))
     app.multiselect(key='ann_spectrum_sources').set_value(['a.mzML','b.mzML']).run()
     app.number_input(key='ann_cell_count').set_value(1)
     app.button(key='ann_cell_sum').click().run()

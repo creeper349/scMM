@@ -23,9 +23,8 @@ def batch_process(root_dir, save_root=None, n_jobs=1, **kwargs):
         If provided, save the combined processed :class:`CyESIData` using its
         existing storage API after processing.
     n_jobs : int, default=1
-        Retained for compatibility. Raw-file loading/alignment is always
-        sequential; values greater than one may be used by blockwise cell peak
-        extraction.
+        Retained for compatibility. Pass parallel_workers via kwargs to enable
+        parallel processing within each file.
     **kwargs
         Forwarded to :meth:`CyESIData.load_from_filelist`.
 

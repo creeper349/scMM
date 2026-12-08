@@ -492,8 +492,9 @@ class CyESIData(AnnData):
         obs["cell_keep_reference_snr"] = confirmed.astype(np.uint8)
         obs["reference_status"] = pd.Categorical(np.where(confirmed, "confirmed", "reference_peak_failed_qc"))
 
+        labels = result.get("reference_labels")
         for i, matched_mz in enumerate(result["reference_mz_matched"]):
-            label = f"{float(matched_mz):.6f}".rstrip("0").rstrip(".")
+            label = f"{float(matched_mz):.6f}".rstrip("0").rstrip(".") if labels is None else labels[i]
             obs[f"reference_intensity_{label}"] = result["reference_signal"][
                 peak_frames, i
             ]
@@ -501,9 +502,15 @@ class CyESIData(AnnData):
                 peak_frames, i
             ]
             ref_peaks = result["reference_apex_frames"][:, i]
-            obs[f"reference_peak_frame_id_{label}"] = frame_obs["frame_id"].to_numpy()[ref_peaks]
-            obs[f"reference_peak_intensity_{label}"] = result["reference_signal"][ref_peaks, i]
-            obs[f"reference_peak_ratio_{label}"] = result["reference_ratio"][ref_peaks, i]
+            frame_ids = frame_obs["frame_id"].to_numpy()[ref_peaks]
+            intensities = result["reference_signal"][ref_peaks, i]
+            ratios = result["reference_ratio"][ref_peaks, i]
+            if labels is not None and (ref_peaks < 0).any():
+                frame_ids, intensities, ratios = (np.where(ref_peaks >= 0, values, np.nan)
+                                                  for values in (frame_ids, intensities, ratios))
+            obs[f"reference_peak_frame_id_{label}"] = frame_ids
+            obs[f"reference_peak_intensity_{label}"] = intensities
+            obs[f"reference_peak_ratio_{label}"] = ratios
             obs[f"reference_peak_snr_{label}"] = result["reference_peak_snr"][:, i]
 
         cell_df = result["cell_df"].copy()
@@ -524,12 +531,13 @@ class CyESIData(AnnData):
             "reference_mz_matched": result["reference_mz_matched"].astype(float).tolist(),
             "reference_ppm_error": result["reference_ppm_error"].astype(float).tolist(),
             "reference_mode": reference_mode,
-            "reference_snr_threshold": result["reference_snr_threshold"],
             "reference_noise_floor": result["reference_noise_floor"],
             "n_reference_confirmed": int(confirmed.sum()),
             "n_frames": int(len(frame_data)),
             "n_cells": int(len(cell_df)),
         }
+        if result["reference_snr_threshold"] is not None:
+            processing["reference_snr_threshold"] = result["reference_snr_threshold"]
         uns = {
             "files": {Path(source_file).name: dict(file_meta)},
             "file_meta": {
@@ -583,6 +591,7 @@ class CyESIData(AnnData):
         lockmass=None,
         save_eic_preview=True,
         exclude_ms2=True,
+        parallel_workers=1,
         **preprocess_kwargs,
     ):
         """Load one mzML/mzXML/vendor RAW file and return cell-level AnnData."""
@@ -626,6 +635,7 @@ class CyESIData(AnnData):
                 include_ms2=not exclude_ms2,
                 intensity_dtype=dtype,
                 lockmass_factors=factors,
+                parallel_workers=parallel_workers,
                 **selection,
             )
             summed_mz, summed_intensity = summed.get_peaks()
@@ -672,6 +682,7 @@ class CyESIData(AnnData):
             resolution_200=resolution,
             lockmass_factors=factors,
             collect_tic=save_eic_preview,
+            parallel_workers=parallel_workers,
             **selection,
         )
         frame_obs = cls._frame_obs(
@@ -695,6 +706,7 @@ class CyESIData(AnnData):
             dtype=dtype,
             preview_rt=frame_meta.get("rt") if save_eic_preview else None,
             preview_tic=frame_meta.get("tic"),
+            parallel_workers=parallel_workers,
             debug_hook=debug_hook,
             progress_callback=lambda value, message: report(
                 0.75 + 0.2 * value, message
@@ -762,6 +774,7 @@ class CyESIData(AnnData):
         lockmass=None,
         save_eic_preview=True,
         exclude_ms2=True,
+        parallel_workers=1,
         **preprocess_kwargs,
     ):
         """Process a directory using a shared feature axis and bounded memory."""
@@ -815,6 +828,7 @@ class CyESIData(AnnData):
                     include_ms2=not exclude_ms2,
                     intensity_dtype=dtype,
                     lockmass_factors=file_factors(exp, path, selection, 0.4 * file_index / len(files)),
+                    parallel_workers=parallel_workers,
                     **selection,
                 )
                 mz_grid, intensity = summed.get_peaks()
@@ -879,6 +893,7 @@ class CyESIData(AnnData):
         local_kwargs = dict(preprocess_kwargs)
         local_kwargs.setdefault("show_progress", show_progress)
         local_kwargs.setdefault("n_jobs", n_jobs)
+        local_kwargs["parallel_workers"] = parallel_workers
         objects = []
         for file_index, (path, file_meta) in enumerate(tqdm(
             file_records,
@@ -906,6 +921,7 @@ class CyESIData(AnnData):
                 resolution_200=resolution,
                 lockmass_factors=file_factors(exp, path, selection, 0.4 + 0.55 * file_index / len(files)),
                 collect_tic=save_eic_preview and file_index == 0,
+                parallel_workers=parallel_workers,
                 **selection,
             )
             frame_obs = cls._frame_obs(

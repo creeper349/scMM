@@ -6,19 +6,23 @@ from pathlib import Path
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "SCMM-GUI-0.3.0-fix"
-VERSION = "0.3.0.post1"
+VERSION = "0.4.0"
+NAME = f"SCMM-GUI-{VERSION}"
+SOURCE_VERSIONS = {"0.2.0": "0.2.0", "0.3.0": "0.3.0", "0.3.0-fix": "0.3.0.post1"}
 ROOT_FILES = [".gitignore", "pyproject.toml", "MANIFEST.in", "environment.yml", "README.md",
               "INSTALL_SCMM_GUI.md", "WINDOWS_SETUP_AND_USAGE_BILINGUAL.md", "ANNOTATION_GUIDE.md",
-              "LIPID_NOMENCLATURE.md", "RELEASE_NOTES_0.3.0-fix.md", "UPGRADE_TO_0.3.0-fix.md",
+              "LIPID_NOMENCLATURE.md", f"RELEASE_NOTES_{VERSION}.md", f"UPGRADE_TO_{VERSION}.md",
               "setup_scmm.cmd", "setup_scmm.ps1", "setup_thermo_raw.ps1", "start_scmm.cmd", "start_scmm.ps1",
-              "install_with_python.cmd", "install_with_python.ps1", "docs/languages.md", "docs/plugins.md"]
+              "install_with_python.cmd", "install_with_python.ps1", "docs/languages.md", "docs/plugins.md",
+              "plugins/SCMM-Palantir.zip", "plugins/SCMM-Pertpy.zip",
+              "plugins/scmm_palantir/README.md", "plugins/scmm_pertpy/README.md"]
 
 
 def release_files():
     files = {name: ROOT / name for name in ROOT_FILES}
     for path in (ROOT / "scMM").rglob("*"):
-        if path.is_file() and "__pycache__" not in path.parts and path.suffix in {".py", ".json", ".html", ".ps1"}:
+        asset = "components" in path.parts and (path.suffix == ".js" or path.name.startswith("LICENSE"))
+        if path.is_file() and "__pycache__" not in path.parts and (asset or path.suffix in {".py", ".json", ".html", ".ps1"}):
             files[path.relative_to(ROOT).as_posix()] = path
     for path in (ROOT / "docs" / "images").glob("*.png"):
         files[path.relative_to(ROOT).as_posix()] = path
@@ -38,7 +42,7 @@ def build(destination):
         for name, path in files.items():
             archive.write(path, f"{NAME}/{name}")
     outputs = [full]
-    for source in ("0.2.0", "0.3.0"):
+    for source, package_version in SOURCE_VERSIONS.items():
         directory = f"scmm_patch_{source}"
         cmd = f'''@echo off
 setlocal EnableExtensions DisableDelayedExpansion
@@ -50,7 +54,7 @@ if not "%SCMM_PATCH_EXIT%"=="0" echo [SCMM] Update failed with exit code %SCMM_P
 pause
 exit /b %SCMM_PATCH_EXIT%
 '''
-        manifest = dict(source_version=source, target_version=VERSION, release=NAME, files=list(files))
+        manifest = dict(source_version=package_version, source_label=source, target_version=VERSION, release=NAME, files=list(files))
         readme = f'''# SCMM {source} → {NAME}
 
 1. 关闭 SCMM 网页程序及启动终端。
@@ -64,7 +68,7 @@ exit /b %SCMM_PATCH_EXIT%
 
 Close SCMM, extract the entire patch into the existing software folder, and run `apply_patch_{source}.cmd`. It backs up the previous program, installs the complete updated source, and checks missing/incompatible dependencies. Internet access is needed for dependency installation. Then run `start_scmm.cmd`. Previous settings are in `.scmm-update-backups`.
 
-完整说明见更新后的 `UPGRADE_TO_0.3.0-fix.md`。
+完整说明见更新后的 `UPGRADE_TO_{VERSION}.md`。
 '''
         patch = destination / f"{NAME}-patch-from-{source}.zip"
         with zipfile.ZipFile(patch, "w", zipfile.ZIP_DEFLATED) as archive:

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+body { margin: 0; }
+iframe { border: 0; display: block; width: 100%; height: 780px; }
+</style>
+</head>
+<body>
+<iframe title="Spectrum" sandbox="allow-scripts"></iframe>
+<script>
+const frame = document.querySelector("iframe");
+const session = Date.now() + ":" + Math.random();
+let serial = 0;
+let rendered = "";
+
+function send(type, args = {}) {
+    parent.postMessage({isStreamlitMessage: true, type, ...args}, "*");
+}
+
+window.addEventListener("message", event => {
+    const message = event.data;
+    if (event.source === parent && message?.type === "streamlit:render") {
+        if (rendered !== message.args.chart) {
+            rendered = frame.srcdoc = message.args.chart;
+        }
+    } else if (event.source === frame.contentWindow && message?.type === "scmm:spectrumPeak") {
+        const {mz, feature_id} = message;
+        send("streamlit:setComponentValue", {
+            value: {mz, feature_id, event_id: session + ":" + (++serial)},
+            dataType: "json"
+        });
+    }
+});
+
+send("streamlit:componentReady", {apiVersion: 1});
+send("streamlit:setFrameHeight", {height: 780});
+</script>
+</body>
+</html>

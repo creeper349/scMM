@@ -153,6 +153,12 @@ def test_deconvolution_merges_observed_isotopes_and_corrects_overlapping_series(
     restored = CyESIData.read(data.save(tmp_path / "deconvolved.h5ad"))
     assert len(restored.uns["annotation_isotope_deconvolution"]["overlaps"]) == 3
     assert restored.uns["matrix_layers"][layer]["source"] == "raw"
+    from scMM.plot.annotation import isotope_deconvolution_figure
+
+    figure = isotope_deconvolution_figure(restored, layer, "A", (759., 765.))
+    order = np.argsort(var["mz"])
+    np.testing.assert_allclose(figure.data[1].y, matrix.sum(axis=0)[order])
+    np.testing.assert_allclose(figure.data[3].y, -expected.sum(axis=0)[order])
 
     resolved_layer, resolved = deconvolve_isotopes(data, resolution=2_000_000.)
     assert resolved.empty

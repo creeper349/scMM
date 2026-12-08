@@ -22,12 +22,12 @@ def plotly_scale(cmap):
     return [to_hex(_palette(cmap)(step)) for step in np.linspace(0, 1, 24)]
 
 
-def _contours(x, y, gridsize, cmap, filled):
+def _contours(x, y, gridsize, cmap, filled, bandwidth, bands, cutoff):
     from ..analysis.trends import contour_density
 
-    xx, yy, density = contour_density(x, y, gridsize)
+    xx, yy, density = contour_density(x, y, gridsize, bandwidth)
     peak = density.max()
-    levels = np.linspace(.07 * peak, peak, 9)
+    levels = np.linspace(cutoff * peak, peak, bands + 1)
     levels[-1] = np.nextafter(peak, np.inf)
     palette = _palette(cmap)
     start, stop = (0., 1.) if filled else (.33, .85)
@@ -65,13 +65,13 @@ def _hexbin_traces(x, y, gridsize, cmap, colorbar, log_x, log_y):
     yield go.Scatter(x=axis_values(centers[:, 0], log_x), y=axis_values(centers[:, 1], log_y),
                      mode="markers", showlegend=False,
                      marker=dict(size=6, opacity=.01, color=counts, cmin=0, cmax=vmax, colorscale=plotly_scale(cmap),
-                                 showscale=True, colorbar=dict(colorbar, title="Cells")),
+                                 showscale=True, colorbar=dict(colorbar, title="Cell count")),
                      customdata=counts,
                      hovertemplate="%{x:.4g}, %{y:.4g}<br>Cells: %{customdata:g}<extra></extra>")
 
 
 def plotly_density(figure, x, y, *, style, gridsize, cmap, filled=True, row=1, colorbar=None,
-                   log_x=False, log_y=False):
+                   log_x=False, log_y=False, contour_bandwidth=1.2, contour_bands=8, contour_cutoff=.07):
     """Draw bands only inside the chosen contour levels, leaving the plot background visible."""
     from contourpy import contour_generator
 
@@ -81,7 +81,8 @@ def plotly_density(figure, x, y, *, style, gridsize, cmap, filled=True, row=1, c
             figure.add_trace(trace, row=row, col=1)
         return
 
-    xx, yy, density, levels, colors = _contours(x, y, gridsize, cmap, filled)
+    xx, yy, density, levels, colors = _contours(x, y, gridsize, cmap, filled, contour_bandwidth,
+                                                contour_bands, contour_cutoff)
     generator = contour_generator(x=xx, y=yy, z=density, fill_type="OuterOffset", line_type="Separate")
 
     def path(coords, closed=False):
@@ -109,7 +110,8 @@ def plotly_density(figure, x, y, *, style, gridsize, cmap, filled=True, row=1, c
                                                  tickvals=_density_ticks(levels))), row=row, col=1)
 
 
-def matplotlib_density(ax, x, y, *, style, gridsize, cmap, filled=True, log_x=False, log_y=False, colorbar_axis=None):
+def matplotlib_density(ax, x, y, *, style, gridsize, cmap, filled=True, log_x=False, log_y=False, colorbar_axis=None,
+                       contour_bandwidth=1.2, contour_bands=8, contour_cutoff=.07):
     from matplotlib.cm import ScalarMappable
 
     ax.set_facecolor("white")
@@ -122,10 +124,11 @@ def matplotlib_density(ax, x, y, *, style, gridsize, cmap, filled=True, log_x=Fa
                           xscale="log" if log_x else "linear", yscale="log" if log_y else "linear",
                           cmap=_palette(cmap), vmin=0, zorder=1)
         image.set_clim(0, max(1, image.get_array().max()))
-        ax.figure.colorbar(image, ax=ax, cax=colorbar_axis, label="Cells")
+        ax.figure.colorbar(image, ax=ax, cax=colorbar_axis, label="Cell count")
         return
 
-    xx, yy, density, levels, colors = _contours(x, y, gridsize, cmap, filled)
+    xx, yy, density, levels, colors = _contours(x, y, gridsize, cmap, filled, contour_bandwidth,
+                                                contour_bands, contour_cutoff)
     xx, yy = axis_values(xx, log_x), axis_values(yy, log_y)
     if filled:
         ax.contourf(xx, yy, density, levels=levels, colors=colors, zorder=1)

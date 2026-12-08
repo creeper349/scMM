@@ -5,234 +5,357 @@
 <style>
 * { box-sizing: border-box; }
 body { margin: 0; color: var(--text, #172337); font: 13px system-ui, sans-serif; }
-button { font: inherit; color: inherit; }
-#viewport { height: 318px; overflow: auto; border: 1px solid var(--border); border-radius: 10px;
+#toolbar { display: flex; justify-content: flex-end; gap: 8px; padding: 2px 0 7px; }
+button { font: inherit; color: inherit; background: var(--card); padding: 5px 10px;
+  border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+button:hover { background: var(--header); }
+#board { display: block; width: 100%; height: 318px; touch-action: none;
+  border: 1px solid var(--border); border-radius: 10px;
   background: radial-gradient(circle, var(--border) 1px, transparent 1px) 0 0 / 16px 16px var(--canvas); }
-#board { position: relative; min-width: 100%; min-height: 100%; }
-#wires { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
-.wire { fill: none; stroke: var(--wire); stroke-width: 2; }
-.moving { fill: none; stroke: var(--accent); stroke-width: 2; stroke-dasharray: 5 4; }
-.node { position: absolute; width: 152px; border: 1px solid var(--border); border-radius: 8px;
-  background: var(--card); box-shadow: 0 2px 6px #15253615; }
-.node.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.node.complete .heading { border-left: 3px solid #38a171; }
-.node.running .heading { border-left: 3px solid var(--accent); }
-.node progress { display: block; width: calc(100% - 14px); height: 9px; margin: 5px 7px; accent-color: var(--accent); }
-.node progress[hidden] { display: none; }
-.heading { display: block; width: 100%; min-height: 35px; border: 0; border-radius: 8px 8px 0 0;
-  padding: 6px 8px; background: var(--header); text-align: left; font-weight: 650; cursor: grab; touch-action: none; }
-.heading:active { cursor: grabbing; }
-.ports { padding: 4px 0; }
-.port { display: flex; align-items: center; gap: 5px; width: 100%; padding: 4px 7px; min-height: 24px;
-  border: 0; background: transparent; cursor: crosshair; text-align: left; font-size: 11px; }
-.port.output { justify-content: flex-end; }
-.port:hover, .port.pending, .port.compatible { background: var(--header); }
-.port.connected .dot, .port.pending .dot { background: var(--accent); }
-.port.incompatible { opacity: .4; }
-.dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--wire); flex: none; }
-.input .dot { margin-left: -12px; }
-.output .dot { margin-right: -12px; }
-.port:focus-visible, .heading:focus-visible { outline: 2px solid var(--accent); }
-#hint { min-height: 22px; padding-top: 6px; opacity: .78; }
+#hint { min-height: 23px; padding-top: 5px; opacity: .8; }
+.node, .link { user-select: none; }
+.link { pointer-events: none; }
+[role="button"] { outline: none; }
+.interactive .heading { cursor: grab; }
+.interactive .heading:active { cursor: grabbing; }
+.interactive .port { cursor: crosshair; }
+.interactive .port:hover .hit, .interactable .hit, .heading:focus-visible .hit, .port:focus-visible .hit {
+  fill: var(--header); stroke: var(--accent); stroke-width: 1;
+}
+.incompatible { opacity: .42; }
 </style>
 </head>
 <body>
-<div id="viewport"><div id="board"><svg id="wires" aria-hidden="true"></svg><div id="nodes"></div></div></div>
+<div id="toolbar"><button id="fit" type="button"></button><button id="save" type="button"></button></div>
+<svg id="board" role="group" font-family="system-ui, Microsoft YaHei, sans-serif"></svg>
 <div id="hint" aria-live="polite"></div>
+<script src="d3.v7.min.js"></script>
 <script>
 (() => {
-const viewport = document.getElementById('viewport');
-const board = document.getElementById('board');
-const layer = document.getElementById('nodes');
-const wires = document.getElementById('wires');
-const hint = document.getElementById('hint');
-let data, pending = null, drag = null, cursor = null, lastRevision = null, lastLayout = null;
-const cards = new Map(), ports = new Map();
+  const board = d3.select('#board'), scene = board.append('g');
+  const links = scene.append('g'), cards = scene.append('g');
+  const draft = scene.append('path').attr('class', 'link').attr('fill', 'none')
+    .attr('stroke-width', 2).attr('stroke-dasharray', '5 4').attr('display', 'none');
+  const width = 158, portHeight = 24;
+  let data, palette, rect, pending, revision, layout, title, selected;
+  let positions = new Map(), anchors = new Map();
+  const zoom = d3.zoom().scaleExtent([0.1, 4]).filter(event =>
+    event.type === 'wheel' || (!event.button && !event.target.closest('.node'))
+  ).on('zoom', event => scene.attr('transform', event.transform));
+  board.call(zoom).on('dblclick.zoom', null);
 
-function send(type, values = {}) {
-  parent.postMessage({isStreamlitMessage: true, type, ...values}, '*');
-}
-function action(type, detail) {
-  send('streamlit:setComponentValue', {dataType: 'json', value: {type, ...detail,
-    nonce: Date.now() + Math.random(), revision: data.revision}});
-}
-function line(x1, y1, x2, y2, kind) {
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  const bend = Math.max(35, Math.abs(x2 - x1) / 2);
-  path.setAttribute('class', kind);
-  path.setAttribute('d', `M ${x1} ${y1} C ${x1+bend} ${y1} ${x2-bend} ${y2} ${x2} ${y2}`);
-  wires.appendChild(path);
-}
-function portCenter(port) {
-  const point = port.querySelector('.dot').getBoundingClientRect(), rect = board.getBoundingClientRect();
-  return [point.left - rect.left + point.width / 2, point.top - rect.top + point.height / 2];
-}
-function redraw() {
-  wires.replaceChildren();
-  for (const wire of data.connections) {
-    const from = ports.get(`${wire.source}:out`), into = ports.get(`${wire.target}:${wire.port}`);
-    if (from && into) line(...portCenter(from), ...portCenter(into), 'wire');
+  function send(type, extras = {}) {
+    parent.postMessage({isStreamlitMessage: true, type, ...extras}, '*');
   }
-  if (pending && cursor && ports.has(`${pending.key}:out`))
-    line(...portCenter(ports.get(`${pending.key}:out`)), ...cursor, 'moving');
-}
-function sizeBoard() {
-  board.style.width = Math.max(viewport.clientWidth, ...[...cards.values()].map(card => card.offsetLeft + 178)) + 'px';
-  board.style.height = Math.max(viewport.clientHeight, ...[...cards.values()].map(card => card.offsetTop + card.offsetHeight + 16)) + 'px';
-  wires.setAttribute('width', board.offsetWidth);
-  wires.setAttribute('height', board.offsetHeight);
-}
-function highlight() {
-  for (const port of ports.values()) {
-    const d = port.dataset;
-    port.classList.toggle('pending', pending && d.port === 'out' && pending.key === d.key);
-    const input = pending && d.port !== 'out';
-    port.classList.toggle('compatible', input && pending.type === d.type && pending.key !== d.key);
-    port.classList.toggle('incompatible', input && (pending.type !== d.type || pending.key === d.key));
+
+  function action(type, extras) {
+    send('streamlit:setComponentValue', {dataType: 'json', value: {
+      type, ...extras, revision: data.revision, nonce: Date.now() + Math.random(),
+    }});
   }
-  hint.textContent = data.readOnly ? '' : pending ? data.labels.choose : data.labels.hint;
-  redraw();
-}
-function connect(port) {
-  if (!port || !pending || port.dataset.type !== pending.type || pending.key === port.dataset.key) return false;
-  const source = pending.key;
-  pending = null;
-  cursor = null;
-  action('connect', {source, target: port.dataset.key, port: port.dataset.port});
-  highlight();
-  return true;
-}
-function addPort(container, node, name, type, caption, connected = false) {
-  const output = name === 'out';
-  const port = document.createElement('button'), dot = document.createElement('span');
-  port.type = 'button';
-  port.disabled = data.readOnly;
-  port.className = `port ${output ? 'output' : 'input'}${connected ? ' connected' : ''}`;
-  Object.assign(port.dataset, {key: node.id, port: name, type});
-  port.title = caption + (connected && !output ? ` · ${data.labels.disconnect}` : '');
-  dot.className = 'dot';
-  if (output) port.append(caption, dot); else port.append(dot, caption);
-  if (output) {
-    port.addEventListener('pointerdown', event => {
+
+  function portList(node, type) {
+    if (node.kind !== 'target_merge' && node.kind !== 'merge_mz') return Object.entries(type.inputs);
+    const first = node.kind === 'merge_mz' ? 'mz' : 'mz_1';
+    const connected = data.connections.filter(wire => wire.target === node.id);
+    const numbers = new Set(connected.map(wire => wire.port === 'mz' ? 1 : Number(wire.port.slice(3))));
+    const visible = Math.max(data.readOnly && first === 'mz' ? 1 : 2, numbers.size + (data.readOnly ? 0 : 1));
+    for (let i = 1; numbers.size < visible; i++) numbers.add(i);
+    return [...numbers].sort((a, b) => a - b).map(i => [
+      i === 1 ? first : 'mz_' + i, {type: 'mz', label: data.labels.targetMz + (node.kind === 'target_merge'
+        ? ' ' + (i <= 26 ? String.fromCharCode(64 + i) : 'M' + i) : (visible > 1 ? ' ' + i : ''))},
+    ]);
+  }
+
+  function nodeLabel(node, type) {
+    let label = node.id === 'reference_eic' ? data.labels.referenceEic
+      : node.id === 'features' ? data.labels.featureEic : type.label;
+    if (node.kind === 'reference_mz' && node.parameters?.reference_mz != null)
+      label += ' · ' + node.parameters.reference_mz;
+    if (node.kind === 'target_merge' || node.kind === 'cell_logic')
+      label += ' · ' + (node.parameters?.mass_expression ? data.labels.massExpression : node.parameters?.logic_operation || 'OR');
+    return label;
+  }
+
+  function wrap(text, titleText) {
+    const words = titleText.includes(' ') ? titleText.split(/\s+/) : [...titleText];
+    const separator = titleText.includes(' ') ? ' ' : '';
+    let line = '', count = 1;
+    let span = text.append('tspan').attr('x', 9).attr('y', 19);
+    for (const word of words) {
+      const proposed = line ? line + separator + word : word;
+      span.text(proposed);
+      if (line && span.node().getComputedTextLength() > width - 18) {
+        span.text(line);
+        span = text.append('tspan').attr('x', 9).attr('dy', 15).text(word);
+        line = word;
+        count++;
+      } else {
+        line = proposed;
+      }
+    }
+    return Math.max(34, 24 + 15 * (count - 1));
+  }
+
+  function anchor(id, port) {
+    const local = anchors.get(id + ':' + port), node = positions.get(id);
+    return local && node ? [node.x + local[0], node.y + local[1]] : null;
+  }
+
+  function curve(start, end) {
+    const [x1, y1] = start, [x2, y2] = end, bend = Math.max(35, Math.abs(x2 - x1) / 2);
+    return ['M', x1, y1, 'C', x1 + bend, y1, x2 - bend, y2, x2, y2].join(' ');
+  }
+
+  function redraw() {
+    links.selectAll('path').attr('d', wire =>
+      curve(anchor(wire.source, 'out'), anchor(wire.target, wire.port)));
+  }
+
+  function graphBounds() {
+    const nodes = cards.node().getBBox();
+    if (!data.connections.length) return nodes;
+    const edges = links.node().getBBox();
+    const x = Math.min(nodes.x, edges.x), y = Math.min(nodes.y, edges.y);
+    return {x, y, width: Math.max(nodes.x + nodes.width, edges.x + edges.width) - x,
+            height: Math.max(nodes.y + nodes.height, edges.y + edges.height) - y};
+  }
+
+  function accepts(port) {
+    return pending && pending.key !== port.key && pending.type === port.type
+      && (port.kind !== 'cell_logic' || pending.kind === 'cells');
+  }
+
+  function highlight(point) {
+    const hint = data.readOnly ? '' : pending ? data.labels.choose : data.labels.hint;
+    d3.select('#hint').text(hint);
+    cards.selectAll('.input').classed('interactable', port => !!accepts(port))
+      .classed('incompatible', port => !!pending && !accepts(port));
+    const start = pending && anchor(pending.key, 'out');
+    draft.attr('display', start && point ? null : 'none');
+    if (start && point) draft.attr('d', curve(start, point));
+  }
+
+  function connect(port) {
+    if (!accepts(port)) return;
+    const source = pending.key;
+    pending = null;
+    highlight();
+    action('connect', {source, target: port.key, port: port.name});
+  }
+
+  function button(group, label, onKey) {
+    group.attr('role', 'button').attr('tabindex', 0).attr('aria-label', label)
+      .on('keydown', (event, item) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onKey(item);
+        }
+      });
+  }
+
+  function addPort(card, node, name, input, y) {
+    const output = name === 'out';
+    const active = data.connections.some(wire => output ? wire.source === node.id
+      : wire.target === node.id && wire.port === name);
+    const port = {key: node.id, kind: node.kind, name, type: input.type};
+    const group = card.append('g').datum(port).attr('class', output ? 'port output' : 'port input');
+    const x = output ? width : 0;
+    anchors.set(node.id + ':' + name, [x, y]);
+    group.attr('transform', 'translate(0,' + y + ')');
+    group.append('title').text(input.label + (active && !output && !data.readOnly ? ' · ' + data.labels.disconnect : ''));
+    group.append('rect').attr('class', 'hit').attr('x', -7).attr('y', -11).attr('width', width + 14)
+      .attr('height', 22).attr('rx', 4).attr('fill', 'transparent');
+    group.append('circle').attr('cx', x).attr('r', 4.5).attr('stroke', palette.wire)
+      .attr('fill', active ? palette.accent : palette.card);
+    group.append('text').attr('x', output ? width - 10 : 10).attr('y', 4)
+      .attr('text-anchor', output ? 'end' : 'start').attr('font-size', 11).text(input.label);
+    if (data.readOnly) return;
+    const activate = () => {
+      if (output) {
+        pending = port;
+        highlight();
+      } else if (pending) {
+        connect(port);
+      } else if (active) {
+        action('disconnect', {target: node.id, port: name});
+      }
+    };
+    button(group, input.label, activate);
+    if (output) group.on('pointerdown', event => {
       if (event.button !== 0) return;
-      pending = {key: node.id, type};
+      pending = {...port, pointerId: event.pointerId};
+      highlight(d3.pointer(event, scene.node()));
+    });
+    else group.on('click', activate);
+  }
+
+  function progress() {
+    cards.selectAll('.node').each(function(node) {
+      const card = d3.select(this), value = data.progress[node.id];
+      const running = typeof value === 'number' && value < 100;
+      const complete = data.completed.includes(node.id) || value === 100;
+      card.select('.border').attr('stroke', node.id === data.selected || running ? palette.accent
+        : complete ? palette.complete : palette.border);
+      card.select('.progress').attr('display', running ? null : 'none');
+      card.select('.progress-value').attr('width', running ? (width - 16) * value / 100 : 0);
+    });
+  }
+
+  function fit() {
+    if (!rect || !rect.width || !rect.height) return;
+    const w = board.node().clientWidth, h = board.node().clientHeight;
+    const scale = Math.max(0.1, Math.min(1, (w - 30) / rect.width, (h - 30) / rect.height));
+    board.call(zoom.transform, d3.zoomIdentity.translate(15 - rect.x * scale, 15 - rect.y * scale).scale(scale));
+  }
+
+  function revealSelection() {
+    const node = positions.get(data.selected);
+    if (!node) return;
+    const viewport = board.node(), transform = d3.zoomTransform(viewport);
+    const [x, y] = transform.apply([node.x + width / 2, node.y + 17]);
+    if (x >= 0 && x <= viewport.clientWidth && y >= 0 && y <= viewport.clientHeight) return;
+    board.call(zoom.transform, d3.zoomIdentity.translate(
+      transform.x + viewport.clientWidth / 2 - x, transform.y + viewport.clientHeight / 2 - y,
+    ).scale(transform.k));
+  }
+
+  function render() {
+    scene.attr('fill', palette.text);
+    cards.selectAll('*').remove();
+    anchors = new Map();
+    positions = new Map(data.nodes.map(node => [node.id, {x: node.x, y: node.y}]));
+    links.selectAll('*').remove();
+    const drag = d3.drag().container(scene.node()).clickDistance(3)
+      .subject((event, node) => ({...positions.get(node.id)}))
+      .on('drag', function(event, node) {
+        const pos = {x: Math.max(0, event.x), y: Math.max(0, event.y)};
+        positions.set(node.id, pos);
+        d3.select(this.parentNode).attr('transform', 'translate(' + pos.x + ',' + pos.y + ')');
+        redraw();
+      }).on('end', (event, node) => {
+        const {x, y} = positions.get(node.id);
+        rect = graphBounds();
+        if (Math.round(x) !== Math.round(node.x) || Math.round(y) !== Math.round(node.y))
+          action('move', {key: node.id, x: Math.round(x), y: Math.round(y)});
+      });
+
+    for (const node of data.nodes) {
+      const type = data.types[node.kind], label = nodeLabel(node, type);
+      const card = cards.append('g').datum(node).attr('class', 'node').attr('data-node', node.id)
+        .attr('transform', 'translate(' + node.x + ',' + node.y + ')');
+      const border = card.append('rect').attr('class', 'border').attr('rx', 8).attr('width', width)
+        .attr('fill', palette.card).attr('stroke', palette.border).attr('stroke-width', 1.2);
+      const heading = card.append('g').datum(node).attr('class', 'heading');
+      heading.append('title').text(label);
+      const header = heading.append('rect').attr('class', 'hit').attr('x', 1).attr('y', 1)
+        .attr('rx', 7).attr('width', width - 2).attr('fill', palette.header);
+      const headerHeight = wrap(heading.append('text').attr('font-weight', 650).attr('font-size', 13), label);
+      header.attr('height', headerHeight - 1);
+      const ports = portList(node, type);
+      if (type.output !== 'result') ports.push(['out', {type: type.output, label: type.outputLabel}]);
+      ports.forEach(([name, input], i) => addPort(card, node, name, input, headerHeight + 14 + i * portHeight));
+      const height = headerHeight + (ports.length ? ports.length * portHeight + 5 : 6);
+      border.attr('height', height);
+      if (data.readOnly) {
+        const track = card.append('g').attr('class', 'progress').attr('display', 'none');
+        track.append('rect').attr('x', 8).attr('y', height - 5).attr('width', width - 16)
+          .attr('height', 3).attr('rx', 1.5).attr('fill', palette.border);
+        track.append('rect').attr('class', 'progress-value').attr('x', 8).attr('y', height - 5)
+          .attr('height', 3).attr('rx', 1.5).attr('fill', palette.accent);
+      } else {
+        const select = () => action('select', {key: node.id});
+        button(heading, label, select);
+        heading.call(drag).on('click', select);
+      }
+    }
+    links.selectAll('path').data(data.connections.filter(wire => anchor(wire.source, 'out') && anchor(wire.target, wire.port)))
+      .join('path').attr('class', 'link').attr('fill', 'none').attr('stroke', palette.wire).attr('stroke-width', 2);
+    draft.attr('stroke', palette.accent);
+    redraw();
+    highlight();
+    progress();
+    rect = graphBounds();
+  }
+
+  function exportSvg() {
+    if (!data?.nodes.length) return;
+    const clone = scene.node().cloneNode(true);
+    clone.removeAttribute('transform');
+    clone.querySelectorAll('.progress, path[stroke-dasharray]').forEach(item => item.remove());
+    clone.querySelectorAll('.border').forEach(item => item.setAttribute('stroke', palette.border));
+    const bbox = graphBounds(), padding = 12;
+    const svg = d3.create('svg:svg').attr('xmlns', 'http://www.w3.org/2000/svg')
+      .attr('font-family', board.attr('font-family'))
+      .attr('viewBox', [bbox.x - padding, bbox.y - padding, bbox.width + 2 * padding, bbox.height + 2 * padding].join(' '))
+      .attr('width', Math.ceil(bbox.width + 2 * padding)).attr('height', Math.ceil(bbox.height + 2 * padding));
+    svg.append('title').text(data.title);
+    svg.append('rect').attr('x', bbox.x - padding).attr('y', bbox.y - padding)
+      .attr('width', bbox.width + 2 * padding).attr('height', bbox.height + 2 * padding).attr('fill', palette.canvas);
+    svg.node().append(clone);
+    const xml = new XMLSerializer().serializeToString(svg.node());
+    const url = URL.createObjectURL(new Blob([xml], {type: 'image/svg+xml;charset=utf-8'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = (data.title || 'SCMM workflow').replace(/[<>:"/\\|?*]/g, '_').trim() + '.svg';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  document.addEventListener('pointermove', event => {
+    if (pending) highlight(d3.pointer(event, scene.node()));
+  });
+  document.addEventListener('pointerup', event => {
+    if (!pending || pending.pointerId !== event.pointerId) return;
+    const target = event.target.closest('.input');
+    delete pending.pointerId;
+    if (target) connect(d3.select(target).datum());
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && pending) {
+      pending = null;
       highlight();
-    });
-    port.addEventListener('click', event => {
-      if (event.detail === 0) { pending = {key: node.id, type}; highlight(); }
-    });
-  } else {
-    port.addEventListener('click', () => {
-      if (pending) connect(port);
-      else if (connected) action('disconnect', {target: node.id, port: name});
-    });
-  }
-  ports.set(`${node.id}:${name}`, port);
-  container.append(port);
-}
-function updateProgress() {
-  for (const [key, card] of cards) {
-    const progress = data.progress[key];
-    const running = typeof progress === 'number' && progress < 100;
-    card.classList.toggle('complete', data.completed.includes(key) || progress === 100);
-    card.classList.toggle('running', running);
-    const meter = card.querySelector('progress');
-    if (meter) {
-      meter.hidden = !running;
-      if (running) meter.value = progress;
     }
-  }
-}
-function render() {
-  cards.clear();
-  ports.clear();
-  layer.replaceChildren();
-  for (const node of data.nodes) {
-    const type = data.types[node.kind];
-    const card = document.createElement('section'), head = document.createElement('button'), body = document.createElement('div');
-    card.className = `node${node.id === data.selected ? ' selected' : ''}`;
-    card.style.left = `${node.x}px`;
-    card.style.top = `${node.y}px`;
-    head.className = 'heading';
-    head.type = 'button';
-    head.disabled = data.readOnly;
-    head.textContent = type.label;
-    head.title = node.id === 'reference_eic' ? data.labels.referenceEic : node.id === 'features' ? data.labels.featureEic : type.label;
-    if (node.id === 'reference_eic' || node.id === 'features') head.textContent = head.title;
-    head.addEventListener('pointerdown', event => {
-      if (event.button !== 0) return;
-      drag = {key: node.id, card, x: card.offsetLeft, y: card.offsetTop, startX: event.clientX, startY: event.clientY};
-      head.setPointerCapture(event.pointerId);
-    });
-    head.addEventListener('click', event => { if (event.detail === 0) action('select', {key: node.id}); });
-    body.className = 'ports';
-    for (const [name, input] of Object.entries(type.inputs))
-      addPort(body, node, name, input.type, input.label, data.connections.some(wire => wire.target === node.id && wire.port === name));
-    if (type.output !== 'result') addPort(body, node, 'out', type.output, type.outputLabel,
-      data.connections.some(wire => wire.source === node.id));
-    card.append(head, body);
-    if (data.readOnly) {
-      const meter = document.createElement('progress');
-      meter.max = 100;
-      meter.setAttribute('aria-label', head.textContent);
-      card.append(meter);
+  });
+  d3.select('#fit').on('click', fit);
+  d3.select('#save').on('click', exportSvg);
+
+  window.addEventListener('message', event => {
+    if (event.source !== parent || event.data.type !== 'streamlit:render') return;
+    data = event.data.args;
+    const theme = event.data.theme || {}, dark = theme.base === 'dark' || theme.backgroundColor === '#0e1117';
+    const height = data.height || 382;
+    const signature = JSON.stringify([data.revision, data.nodes, data.connections, data.types, data.labels, data.selected, height, theme]);
+    if (data.readOnly && signature === layout) {
+      progress();
+      return;
     }
-    layer.append(card);
-    cards.set(node.id, card);
-  }
-  sizeBoard();
-  updateProgress();
-  highlight();
-}
-document.addEventListener('pointermove', event => {
-  if (!data || (!drag && !pending)) return;
-  if (drag) {
-    const dx = event.clientX - drag.startX, dy = event.clientY - drag.startY;
-    if (Math.hypot(dx, dy) < 3 && !drag.moved) return;
-    drag.moved = true;
-    drag.card.style.left = Math.max(8, drag.x + dx) + 'px';
-    drag.card.style.top = Math.max(8, drag.y + dy) + 'px';
-    sizeBoard();
-  } else {
-    const rect = board.getBoundingClientRect();
-    cursor = [event.clientX - rect.left, event.clientY - rect.top];
-  }
-  redraw();
-});
-document.addEventListener('pointerup', event => {
-  if (drag) {
-    const {key, card, moved} = drag;
-    drag = null;
-    action(moved ? 'move' : 'select', {key, x: card.offsetLeft, y: card.offsetTop});
-  } else if (pending && event.target.closest('.input')) {
-    // Dragging from an output has no input click. A second click is handled by the port.
-    if (event.target.closest('.input') !== document.activeElement) connect(event.target.closest('.input'));
-  }
-});
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') { pending = cursor = null; if (data) highlight(); }
-});
-window.addEventListener('resize', () => { if (data) { sizeBoard(); redraw(); } });
-window.addEventListener('message', event => {
-  if (event.source !== parent || event.data.type !== 'streamlit:render') return;
-  data = event.data.args;
-  const layout = JSON.stringify([data.revision, data.nodes, data.connections, data.types, data.labels, data.selected, event.data.theme]);
-  if (data.readOnly && layout === lastLayout) {
-    updateProgress();
-    return;
-  }
-  lastLayout = data.readOnly ? layout : null;
-  if (data.revision !== lastRevision) { pending = cursor = drag = null; lastRevision = data.revision; }
-  const root = document.documentElement.style, theme = event.data.theme || {};
-  const dark = theme.base === 'dark' || theme.backgroundColor === '#0e1117';
-  Object.entries({text: theme.textColor || '#172337', accent: '#4784db', wire: dark ? '#9bb4d7' : '#587da7',
-    border: dark ? '#435266' : '#c4d3e4', card: theme.backgroundColor || '#fff',
-    canvas: dark ? '#17202d' : '#f5f8fc', header: dark ? '#223449' : '#e6eff9'})
-    .forEach(([key, value]) => root.setProperty(`--${key}`, value));
-  render();
-  send('streamlit:setFrameHeight', {height: 347});
-});
-send('streamlit:componentReady', {apiVersion: 1});
+    layout = data.readOnly ? signature : null;
+    if (data.revision !== revision) {
+      pending = null;
+      revision = data.revision;
+    }
+    palette = {text: theme.textColor || '#172337', accent: '#4784db', complete: '#38a171',
+      wire: dark ? '#9bb4d7' : '#587da7', border: dark ? '#435266' : '#c4d3e4',
+      card: theme.backgroundColor || '#fff', canvas: dark ? '#17202d' : '#f5f8fc',
+      header: dark ? '#223449' : '#e6eff9'};
+    Object.entries(palette).forEach(([name, value]) => document.documentElement.style.setProperty('--' + name, value));
+    board.attr('aria-label', data.title).classed('interactive', !data.readOnly).style('height', (height - 64) + 'px');
+    d3.select('#fit').text(data.labels.fit);
+    d3.select('#save').text(data.labels.export).property('disabled', !data.nodes.length);
+    render();
+    if (title !== data.title) {
+      fit();
+      title = data.title;
+    } else if (data.selected !== selected) {
+      revealSelection();
+    }
+    selected = data.selected;
+    send('streamlit:setFrameHeight', {height});
+  });
+  send('streamlit:componentReady', {apiVersion: 1});
 })();
 </script>
 </body>

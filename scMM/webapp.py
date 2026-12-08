@@ -401,6 +401,7 @@ def _browse_h5ad_output(st):
         if directory:
             current = Path(st.session_state.processing_output_path)
             st.session_state.processing_output_path = str(Path(directory) / current.with_suffix(".h5ad").name)
+            st.session_state.processing_output_manual = True
     except Exception as exc:
         st.error(f"无法选择输出文件夹：{exc}")
 
@@ -549,7 +550,7 @@ def _image_filename(key, file_format, *, figure=None, title=""):
         "supervised_roc": "ROC", "supervised_latent": "监督学习得分图",
         "precision_recall": "PR曲线", "calibration": "校正曲线", "confusion_matrix": "混淆矩阵",
         "msms_mirror": "MSMS镜像谱", "annotation_coverage": "注释覆盖率", "annotation_categories": "注释物质类别",
-        "annotation_cell_spectrum": "辅助注释细胞帧叠加谱",
+        "annotation_cell_spectrum": "辅助注释叠加谱", "annotation_isotope_deconvolution": "同位素解卷积",
     }
     label = labels.get(key, key)
     if key.startswith(("processed_eic_", "processed_chrom_", "preview_chromatogram_", "preview_cell_extraction_")):
@@ -930,6 +931,7 @@ def page_data():
     st = localize(streamlit)
 
     from scMM.file.data import CyESIData
+    from scMM.processing_graph import DEFAULT_WORKFLOW_TEMPLATE
     from scMM.workflows import ProcessingConfig, run_processing
     from scMM.workflow_ui import render_processing_workflow
 
@@ -965,7 +967,7 @@ def page_data():
         "批量文件 / 文件夹：统一质量轴（先累加所有文件，再用共同 m/z 特征提取）": "all",
         "批量文件 / 文件夹：独立质量轴（每个文件单独寻峰，再按 ppm 合并并保留特有峰）": "independent",
     }
-    default_template = legacy_batch_templates.get(configured_mode, "all")
+    default_template = legacy_batch_templates.get(configured_mode, DEFAULT_WORKFLOW_TEMPLATE)
     if configured_mode in legacy_batch_templates:
         configured_mode = "批量文件 / 文件夹"
     mode_index = list(modes).index(configured_mode) if configured_mode in modes else 0
@@ -1013,20 +1015,44 @@ def page_data():
         return
 
     st.subheader("结果输出")
-    output_default, output_help = _parameter("data.output_path", "results/scmm_result.h5ad")
-    output_default = Path(output_default)
-    if not output_default.is_absolute(): output_default = Path.cwd() / output_default
-    if "processing_output_path" not in st.session_state:
-        st.session_state.processing_output_path = str(output_default)
-    if st.button("📁 选择 H5AD 输出文件夹"):
+    from scMM.file.acquisition import resolve_ms_files
+
+    fallback, output_help = _parameter("data.output_path", "results/scmm_result.h5ad")
+    sources = resolve_ms_files(crop_paths if batch else crop_paths[:1])
+    output_default = str(sources[0].with_suffix(".h5ad") if sources else Path(fallback).expanduser().resolve())
+    state = st.session_state
+    if "processing_output_path" not in state or not state.get("processing_output_manual", False):
+        state.processing_output_path = output_default
+    output_tools, output_reset = st.columns(2)
+    if output_tools.button("📁 选择 H5AD 输出文件夹"):
         _browse_h5ad_output(st)
-    output_path = st.text_input("H5AD 输出路径", key="processing_output_path", help=output_help)
+    if state.get("processing_output_manual") and output_reset.button("恢复默认输出路径", key="processing_output_reset"):
+        state.processing_output_manual = False
+        state.processing_output_path = output_default
+
+    def mark_output_path():
+        state.processing_output_manual = True
+
+    output_path = st.text_input("H5AD 输出路径", key="processing_output_path", help=output_help,
+                                on_change=mark_output_path)
     metadata_default, metadata_help = _parameter("data.metadata_path", "")
     metadata = st.text_input("样本元数据 CSV（可选）", value=str(metadata_default), key="data_metadata_csv", help=metadata_help)
     graph, assets = render_processing_workflow(
         st, crop_paths, batch=batch, parameter=_parameter, acquisition_defaults=_acquisition_defaults,
-        default_template=default_template if batch else "all",
+        default_template=default_template if batch else DEFAULT_WORKFLOW_TEMPLATE,
     )
+
+    from scMM.util.parallel import worker_count
+
+    a, b, c = st.columns(3)
+    parallel_workers = 1
+    if a.checkbox("并行提峰", key="data_parallel_enabled",
+                  help="对谱图叠加、EIC 提取和特征降噪同时启用多线程。"):
+        if b.checkbox("使用全部逻辑处理器", key="data_parallel_auto"):
+            parallel_workers = 0
+        else:
+            available = worker_count(0)
+            parallel_workers = c.number_input("并发数", 1, available, min(4, available), key="data_parallel_workers")
 
     def process(progress):
         if not input_path.strip():
@@ -1037,6 +1063,7 @@ def page_data():
             metadata_path=metadata,
             file_ranges=file_ranges,
             reference_mz=[],
+            parallel_workers=parallel_workers,
         )
         return run_processing(config, workflow=graph, workflow_assets=assets, progress_callback=progress)
 
@@ -1066,6 +1093,21 @@ def _preview_source(st):
     return st.text_input("预览文件", key="preview_path", help=_parameter("preview.file", "")[1])
 
 
+def _preview_workflow_eic(st, data):
+    from scMM.processing_graph import EIC_DEFAULTS, PRESET_EIC_SETTINGS, feature_eic_settings
+
+    graph = st.session_state.get("workflow_graph")
+    try:
+        if graph is None and data is not None and (saved := data.uns.get("processing_workflow")):
+            graph = json.loads(saved)
+        if graph is not None:
+            eic, frames = feature_eic_settings(graph)
+            return {**EIC_DEFAULTS, **eic}, frames
+    except (ValueError, KeyError, TypeError):
+        pass
+    return {**EIC_DEFAULTS, **PRESET_EIC_SETTINGS}, {}
+
+
 def page_preview():
     import plotly.graph_objects as go
     import streamlit as streamlit
@@ -1074,6 +1116,8 @@ def page_preview():
 
     from scMM.analysis import cell_detection_preview, chromatogram_preview, spectrum_preview
     from scMM.eic_ui import chromatogram_figure, processed_eic_panel, lockmass_report, lockmass_controls, reference_qc_controls
+    from scMM.processing_graph import EIC_DEFAULTS
+    from scMM.workflow_ui import FIELDS, _field, eic_fields
     from scMM.workflows import parse_reference_mz
 
     st.header("原始信号交互预览")
@@ -1085,9 +1129,11 @@ def page_preview():
         "resolution": "preview.resolution"})
     c1, c2 = st.columns(2)
     msconvert = ""
-    value, help_text = _parameter("preview.ppm", 10.0); ppm = c2.number_input("EIC ppm", 0.01, 1000.0, float(value), help=help_text)
     exclude_default, _ = _parameter("data.exclude_ms2", True)
     data = st.session_state.data
+    workflow_eic, workflow_frames = _preview_workflow_eic(st, data)
+    value, help_text = _parameter("preview.ppm", 10.0)
+    ppm = c2.number_input("EIC ppm", 0.01, 1000.0, float(workflow_eic.get("ppm_tol", value)), help=help_text)
     processing = data.uns.get("processing", {}) if data is not None else {}
     if "ms_levels" in processing or "ms_level" in processing:
         exclude_default = 2 not in processing.get("ms_levels", [processing.get("ms_level")])
@@ -1102,31 +1148,54 @@ def page_preview():
     with tic_tab:
         processed_eic_panel(st, st.session_state.data, chromatogram=True)
         preview_ref_default, preview_ref_help = _parameter("preview.eic_mz", st.session_state.get("extraction_reference", "734.5929"))
-        references = st.text_input(
+        tic_references = st.text_input(
             "EIC m/z（逗号分隔）",
             value=str(preview_ref_default),
             key="preview_references",
             help=preview_ref_help,
         )
-        if st.button("读取 TIC / EIC", type="primary"):
+        eic_settings = {name: workflow_eic[name] for name in EIC_DEFAULTS}
+        eic_settings.update(prominence_ratio=workflow_eic.get("prominence_ratio"),
+                            peak_distance=workflow_eic.get("peak_distance", 3))
+        eic_resolution = float(workflow_frames.get("resolution", st.session_state.cell_preview_resolution))
+        custom = st.checkbox("自定义 EIC 计算方法", key="preview_custom_eic",
+                             help="默认沿用数据导入流程的特征 EIC 提取设置。")
+        if custom:
+            fields = eic_fields(st, eic_settings, "preview_eic", _parameter)
+            for name in fields:
+                if name != "ppm_tol":
+                    eic_settings[name] = _field(st, name, eic_settings[name], f"preview_eic_{name}", _parameter)
+            eic_resolution = st.number_input("分辨率 @ m/z 200", 100., 2_000_000., eic_resolution,
+                                             key="preview_eic_resolution")
+        else:
+            method = tr(FIELDS["extraction_method"][3][eic_settings["extraction_method"]])
+            if eic_settings["extraction_method"] == "centroid":
+                method = tr(FIELDS["centroid_match"][3][eic_settings["centroid_match"]])
+                if eic_settings["reuse_file_centroids"]:
+                    method += " · " + tr("复用文件中的质心峰表")
+            st.caption(method)
+        request = (path, exclude_ms2, tic_references, ppm, eic_resolution, tuple(eic_settings.items()))
+        if st.button("读取 TIC / EIC", type="primary", disabled=not path):
             result = _execute(
                 st,
                 terminal,
                 "读取 TIC/EIC",
                 lambda progress: chromatogram_preview(
                     path,
-                    parse_reference_mz(references),
+                    parse_reference_mz(tic_references),
                     ppm=ppm,
                     exclude_ms2=exclude_ms2,
                     msconvert_path=msconvert or None,
                     progress_callback=progress,
+                    eic_settings=eic_settings,
+                    resolution=eic_resolution,
                 ),
-                on_success=lambda result: st.session_state.update(preview_chrom=((path, exclude_ms2), result[0])),
+                on_success=lambda result, signature=request: st.session_state.update(preview_chrom=(signature, result[0])),
             )
             if result is not None:
                 st.rerun()
         saved = st.session_state.preview_chrom
-        if isinstance(saved, tuple) and saved[0] == (path, exclude_ms2) and not saved[1].empty:
+        if isinstance(saved, tuple) and saved[0] == request and not saved[1].empty:
             frame = saved[1]
             marked = np.zeros(len(frame), dtype=bool)
             confirmed = None
@@ -2638,7 +2707,7 @@ def _association_ui(st, data):
     show_fit = c.checkbox("显示拟合线与置信区间", value=True, key="association_show_fit")
     include_zeros = a.checkbox("相关性使用零值", value=True, key="association_include_zeros")
     confidence = b.number_input("拟合均值置信水平", .8, .999, .95, key="association_confidence")
-    permutations = c.number_input("Permutation 次数", 99, 99999, 999, step=100, key="association_permutations")
+    permutations = c.number_input("置换检验次数", 99, 99999, 999, step=100, key="association_permutations")
     seed = c.number_input("相关性随机种子", 0, 2147483647, 42, key="association_seed")
     if log_x or log_y:
         st.caption("对数轴只纳入正值。相关系数、置换检验、拟合和边缘分布均按选定的坐标尺度计算。")
@@ -2650,16 +2719,39 @@ def _association_ui(st, data):
                                  key="association_y_distribution")
     bins = c.number_input("边缘直方图箱数", 5, 100, 25, key="association_marginal_bins") if "Histogram" in (
         x_distribution, y_distribution) else 25
+    x_bandwidth = y_bandwidth = 1.
+    if x_distribution == "KDE":
+        value, help_text = _bounded_default("association.x_bandwidth", 1., .1, 5.)
+        x_bandwidth = a.number_input("X 轴核密度带宽倍率", .1, 5., float(value), .1, help=help_text,
+                                     key="association_x_bandwidth")
+    if y_distribution == "KDE":
+        value, help_text = _bounded_default("association.y_bandwidth", 1., .1, 5.)
+        y_bandwidth = b.number_input("Y 轴核密度带宽倍率", .1, 5., float(value), .1, help=help_text,
+                                     key="association_y_bandwidth")
 
     style = "Scatter"
     cmap, gridsize, filled, contour_points = "viridis", 35, True, True
+    contour_bandwidth, contour_bands, contour_cutoff = 1.2, 8, .07
     if mode == modes[0]:
+        a, b, c = st.columns(3)
         style = a.selectbox("相关性图样式", ["Scatter", "Hexbin", "Contour"], key="association_style")
     if style != "Scatter":
         palettes = CONTOUR_PALETTES if style == "Contour" else ["viridis", "plasma", "magma", "cividis"]
         cmap = b.selectbox("密度色图", palettes, key=f"association_cmap_{style}")
-        gridsize = c.slider("密度网格数", 8, 100, 35, key="association_density_grid")
+        value, help_text = _bounded_default("association.hexbin_grid" if style == "Hexbin" else "association.contour_grid",
+                                            35, 8, 150)
+        gridsize = c.slider("六边形网格数" if style == "Hexbin" else "等高线网格分辨率", 8, 150, int(value),
+                            help=help_text, key=f"association_density_grid_{style}")
         if style == "Contour":
+            value, help_text = _bounded_default("association.contour_bandwidth", 1.2, .2, 8.)
+            contour_bandwidth = a.number_input("等高线平滑带宽（网格单位）", .2, 8., float(value), .1,
+                                              help=help_text, key="association_contour_bandwidth")
+            value, help_text = _bounded_default("association.contour_bands", 8, 2, 24)
+            contour_bands = b.number_input("等高线分级数", 2, 24, int(value), help=help_text,
+                                          key="association_contour_bands")
+            value, help_text = _bounded_default("association.contour_cutoff_pct", 7, 1, 60)
+            contour_cutoff = c.slider("等高线最低相对密度（%）", 1, 60, int(value), help=help_text,
+                                      key="association_contour_cutoff") / 100
             filled = b.checkbox("填充等高线色带", value=True, key="association_contour_fill")
             contour_points = c.checkbox("叠加原始散点", value=True, key="association_contour_points")
 
@@ -2713,7 +2805,8 @@ def _association_ui(st, data):
     plot_options = dict(style=style if computed["mode"] == modes[0] else "Scatter",
                         gridsize=gridsize, filled=filled, contour_points=contour_points, show_fit=show_fit,
                         log_x=computed["log_x"], log_y=computed["log_y"], x_distribution=x_distribution,
-                        y_distribution=y_distribution, bins=bins)
+                        y_distribution=y_distribution, bins=bins, x_bandwidth=x_bandwidth, y_bandwidth=y_bandwidth,
+                        contour_bandwidth=contour_bandwidth, contour_bands=contour_bands, contour_cutoff=contour_cutoff)
     figure = association_figure(results, xlabel, ylabel, cmap=cmap, **plot_options)
     redraw = partial(redraw_association, results=results, **plot_options)
     _plotly_with_export(st, figure, "numeric_association", redraw=redraw)

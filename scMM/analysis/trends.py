@@ -42,7 +42,26 @@ def profiles(coordinate, values, bins=20, spacing="quantile", statistic="median"
         groups = pd.cut(coordinate, bins, labels=False)
     pooled = values.groupby(groups, sort=True).agg(statistic)
     pooled.index = pd.Series(coordinate).groupby(groups, sort=True).mean().to_numpy()
-    return pooled.groupby(level=0).mean().T
+    result = pooled.groupby(level=0).mean().T
+    result.attrs["trend_bounds"] = (float(np.min(coordinate)), float(np.max(coordinate)))
+    return result
+
+
+def trend_line(summary, start, stop):
+    """Extend the outer estimates to the feature's observed endpoints."""
+    valid = np.flatnonzero(np.isfinite(summary))
+    if not len(valid):
+        return summary.iloc[:0]
+    section = summary.iloc[valid[0]:valid[-1] + 1]
+    centers = np.clip(section.index.to_numpy(dtype=float), start, stop)
+    line = pd.Series(section.to_numpy(), index=centers)
+    if not line.index.is_unique:
+        line = line.groupby(level=0, sort=False).mean()
+    if start < line.index[0]:
+        line.loc[start] = line.iloc[0]
+    if stop > line.index.max():
+        line.loc[stop] = line.loc[line.index.max()]
+    return line.sort_index()
 
 
 def cluster_trends(
@@ -74,16 +93,17 @@ def cluster_trends(
             raise ValueError("Cluster count exceeds the number of eligible feature trends.")
         tree = linkage(pdist(curves, metric=metric), method=method)
         labels = cut_tree(tree, n_clusters=n_clusters).ravel()
+    curves.attrs.update(profile.attrs)
     return curves, pd.Series(labels + 1, index=curves.index, name="trend_cluster")
 
 
-def contour_density(x, y, gridsize):
+def contour_density(x, y, gridsize, bandwidth=1.2):
     from scipy.ndimage import gaussian_filter
 
     counts, xx, yy = np.histogram2d(x, y, bins=gridsize)
-    pad = 4
+    pad = max(4, int(np.ceil(4 * bandwidth)))
     positions = np.arange(-pad, gridsize + pad) + .5
-    density = gaussian_filter(np.pad(counts.T, pad), 1.2, mode="constant")
+    density = gaussian_filter(np.pad(counts.T, pad), bandwidth, mode="constant")
     return xx[0] + positions * (xx[1] - xx[0]), yy[0] + positions * (yy[1] - yy[0]), density
 
 
@@ -142,6 +162,7 @@ def feature_figure(
                 mask = groups.eq(group).to_numpy(dtype=bool)
                 ax.scatter(x[mask], y[mask], s=point_size, color=palette(i), alpha=0.7, label=str(group))
             ax.legend(title=color_label, bbox_to_anchor=(1, 1), loc="upper left")
-        ax.plot(profile.columns, profile.loc[name], color=color, lw=line_width)
+        line = trend_line(profile.loc[name], x.min(), x.max())
+        ax.plot(line.index, line, color=color, lw=line_width, marker="o" if len(line) == 1 else None)
         ax.set(xlabel=axis, ylabel="Intensity", title=str(name))
     return fig

@@ -76,6 +76,7 @@ class ProcessingConfig:
     reference_snr_threshold: float | None = None
     reference_noise_floor: float = DEFAULT_REFERENCE_NOISE_FLOOR
     exclude_ms2: bool = True
+    parallel_workers: int = 1
 
 
 def run_processing(
@@ -87,6 +88,9 @@ def run_processing(
 ):
     """Extract a CyESI dataset and report GUI-friendly progress."""
     from .analysis import render_quality_report
+    from .util.parallel import worker_count
+
+    workers = worker_count(config.parallel_workers)
 
     def report(fraction, message):
         if progress_callback is not None:
@@ -120,6 +124,7 @@ def run_processing(
         data = run_processing_graph(config, workflow, workflow_assets or {}, metadata, extract_progress, batch=batch)
     else:
         data = _run_legacy_processing(config, batch, source, metadata, extract_progress)
+    getattr(data, "uns", {}).setdefault("processing", {})["parallel_workers"] = workers
     if config.rt_range is not None or config.frame_range is not None:
         data.uns.setdefault("processing", {}).update(
             frame_rt_range_seconds=list(config.rt_range or []),
@@ -171,6 +176,7 @@ def _run_legacy_processing(config, batch, source, metadata, progress_callback):
         "noise_window": config.noise_window,
         "max_zero_fraction": config.max_zero_fraction,
         "feature_block_size": config.feature_block_size,
+        "parallel_workers": config.parallel_workers,
         "msconvert_path": config.msconvert_path or None,
         "rt_range": config.rt_range,
         "frame_range": config.frame_range,

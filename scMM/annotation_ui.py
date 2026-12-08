@@ -119,7 +119,7 @@ def apply_table_edit(data, table, row_id, column, value):
     data.uns["annotation"]["table"] = table
 
 
-def _dynamic_table(st, data, table):
+def _dynamic_table(st, data, table, *, scroll_to=None):
     from scMM.i18n import tr
     import streamlit.components.v1 as components
     component = components.declare_component("scmm_annotation_table", path=str(Path(__file__).with_name("components") / "annotation_table"))
@@ -129,9 +129,10 @@ def _dynamic_table(st, data, table):
     records = chunk.astype(object).where(chunk.notna(), None).to_dict("records")
     columns = [dict(key=k, label=tr(label), width=width, editable=k in {"name", "formula", "category", "adduct", "database_id"}) for k, label, width in _COLUMNS]
     event = component(dataset=str(id(data)), total=len(table), row=row, columns=columns, records=records,
-                      labels={"locate": tr("点击定位细胞帧叠加谱中的特征峰"), "mirror": tr("MS/MS 对比"),
+                      labels={"locate": tr("点击定位叠加谱中的特征峰"), "mirror": tr("MS/MS 对比"),
                               "status": tr("滚动加载 · 文本修改后按 Enter 或移开焦点保存")},
                       selected_feature=st.session_state.get("ann_spectrum_feature"),
+                      scroll_to=scroll_to,
                       key=f"ann_table_{id(data)}", default=None)
     if event and event.get("event_id") != st.session_state.get("ann_last_event"):
         st.session_state.ann_last_event = event["event_id"]
@@ -189,6 +190,11 @@ def _results(st, data, terminal):
     from scMM.webapp import _plotly_with_export
     from scMM.group_sets_ui import render_group_sets
     import plotly.graph_objects as go
+    requested = st.session_state.pop("ann_spectrum_jump", None)
+    if requested is not None and requested[0] == id(data) and requested[1] in data.var_names:
+        feature = st.session_state.ann_spectrum_feature = requested[1]
+    else:
+        feature = None
     annotation = data.uns.get("annotation")
     if annotation is None:
         st.info("设置数据库和匹配参数后，点击“开始注释 / 刷新”。")
@@ -217,7 +223,11 @@ def _results(st, data, terminal):
         table = standardize_lipid_annotations(table)
         data.uns["annotation"]["table"] = table
     st.caption("脂质自动按总组成合并；原始候选保存在 candidate_metrics 中。代表谱按 dot product 降序、匹配碎片数降序选择。特征按 m/z 升序，候选按综合分数降序排列。同位素位于末尾，文本可编辑。")
-    _dynamic_table(st, data, table)
+    positions = np.flatnonzero(table["feature_id"].eq(feature)) if feature is not None else []
+    scroll_to = int(positions[0]) if len(positions) else None
+    if scroll_to is not None:
+        st.session_state.ann_table_row = max(0, min(scroll_to, len(table) - 16) // 50 * 50)
+    _dynamic_table(st, data, table, scroll_to=scroll_to)
     row_id = st.session_state.pop("ann_mirror", None)
     if row_id in table.index:
         _mirror_dialog(st, annotation, row_id)
@@ -231,9 +241,14 @@ def _results(st, data, terminal):
             count = write_annotations(data, table, mapping=mapping)
             _invalidate_group_sets(st)
             st.success(f"已将 {count} 个特征的 {len(mapping)} 项注释指标写入 var。")
-    if st.button("导出注释表格"):
+    exports, prm = st.columns(2)
+    if exports.button("导出注释表格"):
         st.download_button("下载注释表格 CSV", export_annotations(table).to_csv(index=False).encode("utf-8-sig"),
                            "scmm_annotations.csv", "text/csv", on_click="ignore")
+    if prm.button("导出 PRM 方法", key="ann_prm_open") and row_id not in table.index:
+        from scMM.prm_ui import prm_dialog
+
+        prm_dialog(st, annotation, data.var.get("annotation_isotope"))
     st.caption("规则脂质按总组成输出；复杂色素、天然产物、衍生物及小分子保留各自原名并逐行导出。candidate_metrics 保留原始指标。")
     _spectrum_assistance(st, data, terminal)
     levels, categories = annotation_report(data, table)
@@ -312,16 +327,11 @@ def _manual_annotations(st, data):
         st.success(f"已写入 {len(mapping)} 个 var 字段，匹配 {count} 个特征。")
 
 
-def _spectrum_assistance(st, data, terminal):
+def _sampled_cell_spectrum(st, data, terminal):
     from scMM.analysis.annotation_tools import sum_cell_frames
     from scMM.file.dialogs import choose_local_path
-    from scMM.plot.annotation import cell_spectrum_figure
-    from scMM.webapp import _execute, _plotly_with_export, _parameter, _choice, _acquisition_defaults
-    st.subheader("细胞帧叠加谱辅助注释")
-    if not {"source_file", "frame_id"}.issubset(data.obs):
-        st.info("当前数据缺少源文件或帧序号信息，请重新导入原始文件。")
-        return
-    plot_area = st.container()
+    from scMM.webapp import _execute, _parameter, _choice, _acquisition_defaults
+
     sources = data.obs["source_file"].astype(str).unique().tolist()
     selected = st.multiselect("参与叠加的质谱源文件（可多选）", sources, key="ann_spectrum_sources",
                              help="可指定多个质谱文件，仅从所选文件对应的细胞帧中抽取并叠加。")
@@ -354,7 +364,6 @@ def _spectrum_assistance(st, data, terminal):
     seed = _number(b, "抽样随机种子", "cell_seed", 42, 0, 2147483647)
     value, help_text = _parameter("annotation.cell_active", True)
     active = c.checkbox("仅使用有效细胞", value, key="ann_cell_active", help=help_text)
-    finite_mz = data.var["mz"].to_numpy(float)
     mz_min = _number(a, "叠加 m/z 下限", "cell_mz_min", max(.01, float(np.nanmin(finite_mz)) - 2.), .01, 100000.)
     mz_max = _number(b, "叠加 m/z 上限", "cell_mz_max", float(np.nanmax(finite_mz)) + 5., .02, 100000.)
     resolution = _number(c, "200 m/z 处分辨率", "cell_resolution", 35000., 100., 1000000.)
@@ -379,24 +388,112 @@ def _spectrum_assistance(st, data, terminal):
             st.session_state.ann_cell_spectrum = dict(settings=settings, **result)
     cache = st.session_state.get("ann_cell_spectrum", {})
     if cache.get("settings") != settings:
-        plot_area.caption("选择下方源文件并读取细胞帧后显示叠加谱。参数更新后可重新读取。")
-        return
+        return None
     report = pd.DataFrame(cache["sources"])
     report["frame_ids"] = report["frame_ids"].map(lambda values: ", ".join(map(str, values)))
     st.dataframe(report.rename(columns={"source_file": "文件", "n_cell_frames": "实际帧数", "frame_ids": "原始帧序号（从 0 开始）"}),
                  hide_index=True, use_container_width=True)
+    return cache
+
+
+def _saved_spectra(data):
+    spectra = data.uns.get("summed_spectra", {})
+    if spectra:
+        return spectra, False
+    # Older workflows can still have a reduced copy of the summed profile.
+    previews = data.uns.get("workflow_preview", {})
+    return {key: item for key, item in previews.items() if {"mz", "intensity"} <= item.keys()}, True
+
+
+def _spectrum_assistance(st, data, terminal):
+    from scMM.i18n import tr
+    from scMM.plot.annotation import cell_spectrum_figure, isotope_deconvolution_figure, isotope_family, spectrum_focus
+    from scMM.webapp import _plotly_with_export
+
+    st.subheader("叠加谱与同位素校正")
+    if not data.n_vars or "mz" not in data.var:
+        return
+    plot_area = st.container()
+    saved, reduced = _saved_spectra(data)
+    can_sample = {"source_file", "frame_id"}.issubset(data.obs)
+    use_saved = bool(saved)
+    if saved and can_sample:
+        use_saved = st.radio("谱图来源", ["处理流程保存的叠加谱", "重新抽样叠加"],
+                             horizontal=True, key=f"ann_spectrum_mode_{id(data)}") == "处理流程保存的叠加谱"
+    if use_saved:
+        labels = {}
+        for i, (name, payload) in enumerate(saved.items(), start=1):
+            label = tr("叠加谱 {0}").format(i) if reduced or name.startswith("Workflow · ") else name
+            if file_name := payload.get("source_file", payload.get("source", "")):
+                label += f" · {file_name}"
+            if len(references := payload.get("reference_mz", ())):
+                masses = ", ".join(f"{mass:.6f}".rstrip("0").rstrip(".") for mass in references)
+                label += f" · {tr('参考 m/z')} {masses}"
+            labels[name] = label
+        source = st.selectbox("叠加谱来源", list(saved), format_func=labels.__getitem__, key=f"ann_saved_spectrum_{id(data)}")
+        spectrum = saved[source]
+        if reduced:
+            plot_area.caption("此 H5AD 中保存的是降采样叠加谱预览。")
+    elif can_sample:
+        spectrum = _sampled_cell_spectrum(st, data, terminal)
+        if spectrum is None:
+            plot_area.caption("选择下方源文件并读取细胞帧后显示叠加谱。参数更新后可重新读取。")
+    else:
+        spectrum = None
+        plot_area.info("当前数据缺少源文件或帧序号信息，请重新导入原始文件。")
+
+    report = data.uns.get("annotation_isotope_deconvolution", {})
+    layer = report.get("layer")
+    has_deconvolution = layer in data.layers
+    if spectrum is None and not has_deconvolution:
+        return
     st.caption("点击上方注释表中的 Feature ID，或在下方选择特征，即可定位对应峰及同位素峰。切换特征复用已叠加的谱图。")
     feature = st.selectbox("谱图定位特征", data.var_names.tolist(), key="ann_spectrum_feature",
                            format_func=lambda key: f"{key} · m/z {data.var.at[key, 'mz']:.6f}")
-    if not cache["mz"][0] <= float(data.var.at[feature, "mz"]) <= cache["mz"][-1]:
-        st.info("当前特征位于叠加 m/z 范围之外，可调整范围后重新叠加。")
-    half_window = _number(b, "局部放大半宽（Da）", "cell_zoom", 2., .01, 100.)
-    figure = cell_spectrum_figure(data, cache, feature, half_window=half_window)
-    from scMM.plot.spectrum_overview import spectrum_overview_html
-    import streamlit.components.v1 as components
-    with plot_area:
-        components.html(spectrum_overview_html(figure), height=780, scrolling=False)
-    _plotly_with_export(st, figure, "annotation_cell_spectrum", container=plot_area, render=False)
+    half_window = _number(st, "局部放大半宽（Da）", "cell_zoom", 2., .01, 100.)
+    related = isotope_family(data, feature)
+    overlaps = report.get("overlaps") if has_deconvolution else None
+    overlap_features = []
+    if overlaps is not None and not overlaps.empty:
+        overlaps = overlaps.loc[overlaps["source_feature"].isin(related) | overlaps["overlap_feature"].isin(related)]
+        overlap_features = data.var_names.intersection(
+            pd.concat([overlaps["source_feature"], overlaps["overlap_feature"]])).tolist()
+    if spectrum is not None:
+        from scMM.plot.annotation import spectrum_feature_at
+        from scMM.plot.spectrum_overview import spectrum_overview_html
+        import streamlit.components.v1 as components
+
+        if not spectrum["mz"][0] <= float(data.var.at[feature, "mz"]) <= spectrum["mz"][-1]:
+            plot_area.info("当前特征位于所选叠加谱的 m/z 范围之外。")
+        figure = cell_spectrum_figure(data, spectrum, feature, half_window=half_window,
+                                      overlap_features=overlap_features, saved=use_saved)
+        plot_area.caption("点击谱峰可定位对应特征。")
+        component = components.declare_component(
+            "scmm_annotation_spectrum", path=str(Path(__file__).with_name("components") / "annotation_spectrum"))
+        with plot_area:
+            event = component(chart=spectrum_overview_html(figure, pick_peaks=True),
+                              key=f"ann_spectrum_plot_{id(data)}", default=None)
+        if event and event["event_id"] != st.session_state.get("ann_spectrum_event"):
+            st.session_state.ann_spectrum_event = event["event_id"]
+            clicked = spectrum_feature_at(data, event["mz"], event.get("feature_id"))
+            if clicked is not None:
+                st.session_state.ann_spectrum_jump = (id(data), clicked)
+                st.rerun()
+            plot_area.caption("此谱峰在 ppm 容差内没有对应的特征。")
+        _plotly_with_export(st, figure, "annotation_cell_spectrum", container=plot_area, render=False)
+    if has_deconvolution:
+        bounds = spectrum_focus(data, feature, half_window, list(dict.fromkeys([*related, *overlap_features])))
+        comparison = isotope_deconvolution_figure(data, layer, feature, bounds)
+        plot_area.caption(tr("解卷积层：{0}。上方为原始特征强度合计，下方为校正后强度合计，均按当前数据集全部细胞汇总。").format(layer))
+        _plotly_with_export(st, comparison, "annotation_isotope_deconvolution", container=plot_area)
+        if overlaps is not None and not overlaps.empty:
+            plot_area.caption("解卷积运行时的重叠校正记录")
+            plot_area.dataframe(overlaps, hide_index=True, width="stretch", column_config={
+                "source_feature": st.column_config.TextColumn("同位素归属特征"),
+                "overlap_feature": st.column_config.TextColumn("重叠特征"),
+                "theoretical_isotope_mz": st.column_config.NumberColumn("理论同位素 m/z", format="%.6f"),
+                "transferred_intensity": st.column_config.NumberColumn("转移强度合计", format="%.6g"),
+            })
 
 
 def render_annotation_page():

@@ -14,15 +14,34 @@ def chromatogram_preview(
     msconvert_path=None,
     progress_callback=None,
     exclude_ms2=True,
+    eic_settings=None,
+    resolution=35000.,
 ):
     """Return TIC and EIC traces for the requested scan levels."""
     from scMM.file.io import load_single_file
     from scMM.file.trim import selected_frames
 
+    if progress_callback is not None:
+        progress_callback(0., "读取质谱文件")
     exp, metadata = load_single_file(
         str(path), format="auto", msconvert_path=msconvert_path
     )
     references = np.atleast_1d(reference_mz).astype(float)
+    if eic_settings is not None and references.size:
+        from scMM.file.eic import align_file_eic
+        from scMM.processing_graph import EIC_DEFAULTS
+
+        updates = (None if progress_callback is None else
+                   lambda fraction: progress_callback(.2 + .8 * fraction, "提取 TIC / EIC"))
+        values, frames = align_file_eic(
+            path, exp, references, ppm, resolution=resolution, settings={**EIC_DEFAULTS, **eic_settings},
+            include_ms2=not exclude_ms2, collect_tic=True, progress_callback=updates,
+        )
+        traces = pd.DataFrame({"scan": np.arange(len(frames)), "frame_id": frames.index,
+                               "rt": frames["rt"].to_numpy(), "tic": frames["tic"].to_numpy()})
+        for i, target in enumerate(references):
+            traces[f"eic_{np.format_float_positional(target, trim='-')}"] = values.iloc[:, i].to_numpy()
+        return traces, metadata
     tolerances = np.abs(references) * float(ppm) * 1e-6
     windows = [(f"eic_{np.format_float_positional(target, trim='-')}", low, high)
                for target, low, high in zip(references, references - tolerances, references + tolerances)]

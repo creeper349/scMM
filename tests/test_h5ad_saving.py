@@ -86,3 +86,26 @@ page_data()
     assert not app.exception
     assert configurations[0].output_path == str(output / "my_result.h5ad")
     assert app.session_state.h5ad_path == str(output / "my_result.h5ad")
+
+
+def test_processing_output_defaults_to_first_selected_spectrum(tmp_path):
+    a = tmp_path / "z.run.mzML"
+    b = tmp_path / "a.mzML"
+    for path in (a, b):
+        path.write_text("<mzML/>", encoding="utf-8")
+    app = AppTest.from_string('''
+import streamlit as st
+from scMM.webapp import _state, page_data
+_state(st)
+page_data()
+''', default_timeout=30).run()
+    app.radio(key="data_input_mode_widget").set_value("批量文件 / 文件夹").run()
+    app.text_area(key="input_path").set_value(f"{a}\n{b}").run()
+    assert app.text_input(key="processing_output_path").value == str(a.with_suffix(".h5ad"))
+    manual = str(tmp_path / "custom.h5ad")
+    app.text_input(key="processing_output_path").set_value(manual).run()
+    app.text_area(key="input_path").set_value(str(tmp_path)).run()
+    assert app.text_input(key="processing_output_path").value == manual
+    app.button(key="processing_output_reset").click().run()
+    assert app.text_input(key="processing_output_path").value == str(b.with_suffix(".h5ad"))
+    assert not app.exception

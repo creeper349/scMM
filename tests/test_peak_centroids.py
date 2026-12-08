@@ -1,8 +1,8 @@
 import numpy as np
 import pyopenms as oms
 import pytest
-from pandas.testing import assert_frame_equal
 
+import scMM.file.io as spectrum_io
 from scMM.file.io import align_frame, extract_peaks
 
 
@@ -56,15 +56,16 @@ def test_isolated_peak_preserves_centroid_and_fwhm_limit():
     np.testing.assert_allclose(heights, [intensity[7:26].sum()])
 
 
-@pytest.mark.parametrize("aggregate", ["max", "sum"])
-def test_targeted_alignment_preserves_global_peak_selection_and_metadata(aggregate):
+@pytest.mark.parametrize(("aggregate", "expected"), [
+    ("max", [[12., 0., 10.]] * 4),
+    ("sum", [[22., 0., 14.], [22., 0., 14.], [17., 0., 14.], [22., 0., 14.]]),
+])
+def test_targeted_alignment_preserves_global_peak_selection_and_metadata(aggregate, expected):
     exp = oms.MSExperiment()
     heights = [0, 0, 4, 10, 4, 1, 5, 12, 5, 0, 0]
     for i in range(9):
         spec = spectrum(heights)
         if i == 4:
-            # Negative samples can move a weighted centroid outside its sample
-            # window. That scan must be evaluated without the shortcut.
             mz, intensity = spec.get_peaks()
             intensity[4] = -8.
             spec.set_peaks((mz, intensity))
@@ -78,13 +79,36 @@ def test_targeted_alignment_preserves_global_peak_selection_and_metadata(aggrega
     params = dict(ppm=7.01, prominence_ratio=.15, distance=2, resolution_200=35000.,
                   frame_range=(1, 7), rt_range=(4., 14.), lockmass_factors={5: 1.000001},
                   collect_tic=True, aggregate=aggregate)
-    expected, metadata = align_frame(exp, targets, **params)
-    targeted, targeted_metadata = align_frame(exp, targets, targeted=True, **params)
-    assert_frame_equal(expected, targeted, check_exact=True)
-    assert_frame_equal(metadata, targeted_metadata, check_exact=True)
-    assert targeted.index.to_list() == [2, 4, 5, 7]
-    assert targeted[500.].eq(0).all()
-    assert targeted.drop(columns=500.).gt(0).to_numpy().any()
+    aligned, metadata = align_frame(exp, targets, **params)
+    np.testing.assert_array_equal(aligned.to_numpy(), expected)
+    assert aligned.index.to_list() == metadata.index.to_list() == [2, 4, 5, 7]
+    assert metadata.to_dict("list") == {
+        "rt": [4., 8., 10., 14.], "ms_level": [1, 1, 1, 1],
+        "native_id": ["scan=3", "scan=5", "scan=6", "scan=8"],
+        "tic": [41., 29., 41., 41.],
+    }
+
+
+@pytest.mark.parametrize("signed_sample", [0., -9.875])
+def test_centroid_eic_selects_only_possible_peaks_by_default(monkeypatch, signed_sample):
+    intensity = np.zeros(210)
+    intensity[[30, 100, 170]] = [10., 12., 14.]
+    intensity[31] = signed_sample
+    spec = spectrum(intensity)
+    masses, _ = extract_peaks(spec)
+    assert len(masses) == 3
+    exp = oms.MSExperiment()
+    exp.addSpectrum(spec)
+    select_peaks = spectrum_io._targeted_peak_positions
+
+    def select(*args, **kwargs):
+        selected = select_peaks(*args, **kwargs)
+        assert selected.tolist() == [0]
+        return selected
+
+    monkeypatch.setattr(spectrum_io, "_targeted_peak_positions", select)
+    aligned, _ = align_frame(exp, [masses[0]], ppm=1)
+    assert aligned.iat[0, 0] == 10.
 
 
 def test_distant_peaks_keep_fwhm_limits_and_parabola_is_unchanged():
@@ -139,7 +163,7 @@ def test_centroid_eic_supports_nearest_peak_and_both_intensity_conventions():
     centers, apex = extract_peaks(scan, distance=1, resolution_200=35000.)
     _, integrated = extract_peaks(scan, distance=1, resolution_200=35000., centroid_intensity_mode="sum")
     target = centers[0] + .001
-    kwargs = dict(ppm=100., distance=1, resolution_200=35000., targeted=True)
+    kwargs = dict(ppm=100., distance=1, resolution_200=35000.)
     strongest, _ = align_frame(exp, [target], **kwargs)
     nearest, _ = align_frame(exp, [target], centroid_match="nearest", **kwargs)
     area, _ = align_frame(exp, [target], centroid_match="nearest", centroid_intensity_mode="sum", **kwargs)

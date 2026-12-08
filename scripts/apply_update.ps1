@@ -16,7 +16,8 @@ $project = [IO.File]::ReadAllText((Join-Path $targetRoot 'pyproject.toml'))
 $versionMatch = [regex]::Match($project, '(?m)^version\s*=\s*"([^"]+)"')
 $version = $versionMatch.Groups[1].Value
 if ($version -ne $manifest.source_version -and $version -ne $manifest.target_version) {
-    throw "This patch is for SCMM $($manifest.source_version). Detected version: $version"
+    $sourceLabel = if ($manifest.source_label) { $manifest.source_label } else { $manifest.source_version }
+    throw "This patch is for SCMM $sourceLabel. Detected package version: $version"
 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $PSScriptRoot 'payload.zip'))

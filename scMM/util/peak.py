@@ -4,6 +4,8 @@ import pyopenms as oms
 from scipy.ndimage import median_filter, label, uniform_filter1d
 from tqdm.auto import tqdm
 
+from .parallel import ordered_map, worker_count
+
 def filter_spectrum(
     spec: oms.MSSpectrum,
     baseline_window: int = 101,
@@ -139,6 +141,7 @@ def find_cell_peaks(
     dtype=np.float32,
     n_jobs: int = 1,
     feature_block_size: int = 256,
+    parallel_workers: int = 1,
     return_full_baseline: bool = False,
     return_feature_diagnostics: bool = False,
     show_progress: bool = True,
@@ -171,7 +174,7 @@ def find_cell_peaks(
         baseline_window=baseline_window, noise_window=noise_window, dtype=dtype,
         feature_block_size=feature_block_size, return_full_baseline=return_full_baseline,
         return_feature_diagnostics=return_feature_diagnostics, show_progress=show_progress,
-        progress_callback=progress_callback, **filter_kwargs,
+        progress_callback=progress_callback, parallel_workers=parallel_workers, **filter_kwargs,
     )
     return quantify_cell_features(data, windows, peaks, feature_snr_threshold, max_zero_fraction)
 
@@ -187,7 +190,7 @@ def detect_cell_windows(
     data, reference_mz, *, reference_mode="union", ppm_tolerance=10.0,
     baseline_filter=median_filter, baseline_window=51, cell_signal_threshold=5.0,
     reference_snr_threshold=3.0, reference_noise_floor=DEFAULT_REFERENCE_NOISE_FLOOR,
-    noise_window=51, dtype=np.float32, **filter_kwargs,
+    noise_window=51, dtype=np.float32, reference_min_height=None, **filter_kwargs,
 ):
     """Find ratio-defined windows and confirm their reference peaks using local SNR."""
     output_dtype = np.dtype(dtype)
@@ -281,16 +284,36 @@ def detect_cell_windows(
     apex = peaks["feature_apex_frames"]
     snr = peaks["snr"]
     ref_passed = reference_masks[apex, ref_columns] & (snr > 0) & (snr >= reference_snr_threshold)
-    windows.update(reference_apex_frames=apex, reference_peak_snr=snr,
-                   reference_confirmed=ref_passed.any(axis=1) if reference_mode == "union" else ref_passed.all(axis=1))
+    combine = np.any if reference_mode == "union" else np.all
+    windows.update(reference_apex_frames=apex, reference_peak_snr=snr)
+    if reference_min_height is not None:
+        windows["reference_confirmed_before_height"] = combine(ref_passed, axis=1)
+        height = reference_signal[apex, ref_columns] - reference_baseline[apex, ref_columns]
+        ref_passed &= height >= np.asarray(reference_min_height)
+    windows["reference_confirmed"] = combine(ref_passed, axis=1)
     return windows
+
+
+def background_pulse_heights(signal, baseline_window, in_background=None):
+    """Collect one positive, baseline-corrected maximum per background excursion."""
+    if not len(signal):
+        return [np.empty(0) for _ in range(signal.shape[1])]
+    residual = signal - _filter(signal, size=baseline_window)
+    heights = []
+    for samples, trace in zip(signal.T, residual.T):
+        positive = np.isfinite(trace) & (trace > 0) & (samples > 0)
+        if in_background is not None:
+            positive &= in_background
+        edges = np.flatnonzero(np.diff(np.r_[False, positive, False]))
+        heights.append(np.asarray([trace[start:stop].max() for start, stop in edges.reshape(-1, 2)]))
+    return heights
 
 
 def denoise_cell_features(
     data, windows, *, reference_indices=(), baseline_filter=median_filter,
     baseline_window=51, noise_window=51, dtype=np.float32, feature_block_size=256,
     return_full_baseline=False, return_feature_diagnostics=False, return_apex_frames=False,
-    show_progress=True, progress_callback=None, **filter_kwargs,
+    show_progress=True, progress_callback=None, parallel_workers=1, **filter_kwargs,
 ):
     """Measure baseline-corrected apex heights and SNR in preselected cell windows."""
     if feature_block_size < 1 or baseline_window < 1 or noise_window < 2:
@@ -299,7 +322,7 @@ def denoise_cell_features(
     eps = np.finfo(output_dtype).eps
     X = data.to_numpy(dtype=output_dtype, copy=False)
     n_features = X.shape[1]
-    cell_mask = windows["cell_mask"]
+    cell_mask = windows.get("noise_exclusion_mask", windows["cell_mask"])
     window_slices = [slice(start, stop + 1) for start, stop in windows["window_ranges"]]
     n_cells = len(window_slices)
     reference_indices = np.asarray(reference_indices, dtype=np.int64)
@@ -312,15 +335,7 @@ def denoise_cell_features(
     non_cell = (~cell_mask).astype(np.float64)[:, None]
     count = uniform_filter1d(non_cell, size=noise_window, axis=0, mode="constant", cval=0.0) * noise_window
 
-    progress = tqdm(
-        range(0, n_features, feature_block_size),
-        total=(n_features + feature_block_size - 1) // feature_block_size,
-        desc="Cell feature extraction",
-        unit="block",
-        disable=not show_progress,
-    )
-    total_blocks = max(1, (n_features + feature_block_size - 1) // feature_block_size)
-    for block_index, col_start in enumerate(progress):
+    def extract_block(col_start):
         col_stop = min(col_start + feature_block_size, n_features)
         local_refs = reference_indices[(reference_indices >= col_start) & (reference_indices < col_stop)] - col_start
         X_block = X[:, col_start:col_stop]
@@ -358,6 +373,8 @@ def denoise_cell_features(
         background = residual[~cell_mask]
         if background.shape[0] > 1:
             global_noise = np.nanstd(background, axis=0, ddof=1)
+        elif "noise_exclusion_mask" in windows:
+            global_noise = np.full(col_stop - col_start, reference_noise_floor)
         else:
             global_noise = np.nanstd(residual, axis=0)
             global_noise[local_refs] = 0
@@ -384,11 +401,13 @@ def denoise_cell_features(
             snr = corrected_apex / np.maximum(local_noise, eps)
             cell_matrix[cell_i, col_start:col_stop] = corrected_apex
             feature_snr[cell_i, col_start:col_stop] = snr
+    starts = range(0, n_features, feature_block_size)
+    workers = min(worker_count(parallel_workers), max(1, len(starts)))
+    progress = tqdm(ordered_map(extract_block, starts, workers), total=len(starts),
+                    desc="Cell feature extraction", unit="block", disable=not show_progress)
+    for block_number, _ in enumerate(progress, 1):
         if progress_callback is not None:
-            progress_callback(
-                (block_index + 1) / total_blocks,
-                f"特征提取 block {block_index + 1}/{total_blocks}",
-            )
+            progress_callback(block_number / len(starts), f"特征提取 block {block_number}/{len(starts)}")
 
     return {"intensity": cell_matrix, "snr": feature_snr, "baseline": baseline_full,
             "feature_noise": noise_full, "feature_apex_frames": apex_frames}

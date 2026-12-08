@@ -25,6 +25,19 @@ graph.on('plotly_relayout', function(event) {
 });
 """
 
+_SELECT_PEAK = """
+graph.on('plotly_click', function(event) {
+    const point = event.points.find(item => item.data.xaxis === 'x2' && item.y > 0);
+    if (point && Number.isFinite(point.x)) {
+        parent.postMessage({
+            type: 'scmm:spectrumPeak',
+            mz: point.x,
+            feature_id: point.data.meta?.feature_id ?? null
+        }, '*');
+    }
+});
+"""
+
 
 def spectrum_overview_figure(detail):
     figure = make_subplots(rows=2, cols=1, row_heights=[.23, .77], vertical_spacing=.12)
@@ -50,8 +63,11 @@ def spectrum_overview_figure(detail):
     return figure
 
 
-def spectrum_overview_html(detail):
+def spectrum_overview_html(detail, *, pick_peaks=False):
     from scMM.i18n import localize_figure
     figure = spectrum_overview_figure(localize_figure(detail))
-    return figure.to_html(include_plotlyjs=True, full_html=False, post_script=_LINK_VIEWPORT,
+    if pick_peaks:
+        figure.update_layout(clickmode="event", hovermode="closest")
+    post_script = _LINK_VIEWPORT + (_SELECT_PEAK if pick_peaks else "")
+    return figure.to_html(include_plotlyjs=True, full_html=False, post_script=post_script, div_id="scmm-spectrum",
                           config={"displaylogo": False, "scrollZoom": True, "responsive": True})

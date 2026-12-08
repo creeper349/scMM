@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from scMM.analysis.trends import profiles
+from scMM.analysis.trends import feature_figure, profiles
 from scMM.plot.heatmap import with_heatmap_limits
 from scMM.plot.trends import cluster_panels, enlarged_cluster_panel, feature_plot, redraw_clusters, redraw_features
 
@@ -72,6 +72,27 @@ def test_contour_bands_leave_the_background_clear_and_can_be_lines_only():
     export = dict(EXPORT, cmap=CONTOUR_MAP)
     svg = redraw_features(lines, x, values, profile, marker_size=12, contour_filled=False, **args, **export)
     assert b"<text" in svg and b"Smoothed cell count" in svg and b"#334477" not in svg
+
+
+def test_trend_lines_reach_only_the_observed_endpoints_in_both_renderers():
+    time = np.linspace(0, 10, 101)
+    values = pd.DataFrame({"one": time**2, "two": np.where((time >= 1) & (time <= 9), time, np.nan)})
+    profile = profiles(time, values, bins=5)
+    fig = feature_plot(time, values, profile, axis="Time", style="Scatter", colors=None, color_label="",
+                       cmap="viridis", gridsize=15, line="#006600", point="#0044ff", size=10)
+    mpl = feature_figure(time, values, profile, axis="Time", style="Scatter")
+    for series, ax, name, endpoints in zip(fig.data[1::2], mpl.axes, values, [(0., 10.), (1., 9.)]):
+        assert (series.x[0], series.x[-1]) == endpoints
+        np.testing.assert_array_equal(series.x, ax.lines[0].get_xdata())
+        np.testing.assert_allclose(series.y, ax.lines[0].get_ydata())
+        np.testing.assert_array_equal([series.y[0], series.y[-1]], profile.loc[name].iloc[[0, -1]])
+
+    labels = pd.Series(1, index=profile.index)
+    cluster, panels = cluster_panels(profile, labels, list(profile.index), dict.fromkeys(profile.index, "Feature"),
+                                     [1], "Time", "Intensity", "viridis", "#ac3f2f")
+    assert (cluster.data[1].x[0], cluster.data[1].x[-1]) == (0., 10.)
+    assert (cluster.data[2].x[0], cluster.data[2].x[-1]) == (0., 10.)
+    assert panels[0][2].shape[1] == 5
 
 
 def test_cluster_panels_keep_all_trends_and_only_selected_heatmap_rows():

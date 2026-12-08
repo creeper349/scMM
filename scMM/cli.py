@@ -38,6 +38,7 @@ def _process(args):
         "reference_snr_threshold": args.reference_snr,
         "reference_noise_floor": args.reference_noise_floor,
         "exclude_ms2": not args.include_ms2,
+        "parallel_workers": args.workers,
         "show_progress": not args.quiet,
         "msconvert_path": args.msconvert,
     }
@@ -119,6 +120,8 @@ def build_parser():
     process.add_argument("--lockmass-min-intensity", type=float, default=0.0)
     process.add_argument("--cell-threshold", type=float, default=5.0)
     process.add_argument("--feature-snr", type=float, default=3.0)
+    process.add_argument("--workers", type=int, default=1,
+                         help="parallel extraction workers (1: serial, 0: all available logical CPUs)")
     process.add_argument("--include-ms2", action="store_true", help="include MS2 frames alongside MS1 in processing")
     process.add_argument("--reference-snr", type=float, help="reference peak SNR; defaults to --feature-snr")
     process.add_argument("--reference-noise-floor", type=float, default=DEFAULT_REFERENCE_NOISE_FLOOR,

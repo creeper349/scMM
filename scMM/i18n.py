@@ -8,12 +8,22 @@ import re
 PACK_DIRECTORY = Path(__file__).with_name("locales")
 
 
+def _language_packs(directory):
+    paths = sorted(PACK_DIRECTORY.glob("*.json"))
+    if directory:
+        paths.extend(sorted(Path(directory).glob("*.json")))
+    packs = {}
+    for path in paths:
+        pack = json.loads(path.read_text(encoding="utf-8-sig"))
+        code = pack["code"]
+        previous = packs.get(code, {})
+        packs[code] = {**previous, **pack, "name": pack.get("name", previous.get("name", code)),
+                       "messages": {**previous.get("messages", {}), **pack.get("messages", {})}}
+    return packs
+
+
 def languages():
-    paths = list(PACK_DIRECTORY.glob("*.json"))
-    if os.environ.get("SCMM_LANGUAGE_DIR"):
-        paths.extend(Path(os.environ["SCMM_LANGUAGE_DIR"]).glob("*.json"))
-    return {pack["code"]: pack for path in paths
-            for pack in [json.loads(path.read_text(encoding="utf-8-sig"))]}
+    return _language_packs(os.environ.get("SCMM_LANGUAGE_DIR"))
 
 
 def current_language():
@@ -25,9 +35,12 @@ def current_language():
 
 
 @lru_cache(maxsize=16)
-def _catalog(language):
-    pack = languages().get(language, languages()["zh_CN"])
-    messages = pack["messages"]
+def _catalog(language, directory):
+    packs = _language_packs(directory)
+    if language in {"zh_CN", "en"} or language not in packs:
+        messages = packs.get(language, packs["zh_CN"])["messages"]
+    else:
+        messages = {**packs["en"]["messages"], **packs[language]["messages"]}
     patterns = []
     for source, target in messages.items():
         if re.search(r"\{\d+\}", source):
@@ -37,11 +50,15 @@ def _catalog(language):
     return messages, patterns
 
 
-@lru_cache(maxsize=8192)
 def translate(text, language="zh_CN"):
     if not isinstance(text, str):
         return text
-    messages, patterns = _catalog(language)
+    return _translate(text, language, os.environ.get("SCMM_LANGUAGE_DIR"))
+
+
+@lru_cache(maxsize=8192)
+def _translate(text, language, directory):
+    messages, patterns = _catalog(language, directory)
     if text in messages:
         return messages[text]
     for pattern, target in patterns:
@@ -50,7 +67,7 @@ def translate(text, language="zh_CN"):
             values = [messages.get(value, value) for value in match.groups()]
             return target.format(*values)
     if "**" in text:
-        return re.sub(r"\*\*(.+?)\*\*", lambda match: "**" + translate(match[1], language) + "**", text)
+        return re.sub(r"\*\*(.+?)\*\*", lambda match: "**" + _translate(match[1], language, directory) + "**", text)
     return text
 
 
@@ -61,7 +78,7 @@ def tr(text):
 @lru_cache(maxsize=8)
 def _english_plot_labels(_language_dir):
     """Recognize labels already translated by a figure builder or plugin."""
-    packs = languages()
+    packs = _language_packs(_language_dir)
     labels = {key: value for key, value in packs["en"]["messages"].items() if "{" not in key}
     for pack in packs.values():
         for key, localized in pack["messages"].items():
@@ -103,7 +120,7 @@ def localize_figure(figure, *, english_export=False):
             axis = result.layout[key]
             if axis.title.text:
                 axis.title.text = label(axis.title.text)
-        if english_export and key.startswith("coloraxis"):
+        if key.startswith("coloraxis"):
             colorbar = result.layout[key].colorbar
             if colorbar.title.text:
                 colorbar.title.text = label(colorbar.title.text)
@@ -116,21 +133,21 @@ def localize_figure(figure, *, english_export=False):
         marker = getattr(trace, "marker", None)
         if marker is not None and hasattr(marker, "colorbar") and marker.colorbar.title.text:
             marker.colorbar.title.text = label(marker.colorbar.title.text)
-        if english_export:
-            colorbar = getattr(trace, "colorbar", None)
-            if colorbar is not None and colorbar.title.text:
-                colorbar.title.text = label(colorbar.title.text)
-            if trace.type == "pie" and trace.labels is not None:
-                trace.labels = ["Uncategorized" if name == "未分类" else name for name in trace.labels]
+        colorbar = getattr(trace, "colorbar", None)
+        if colorbar is not None and colorbar.title.text:
+            colorbar.title.text = label(colorbar.title.text)
+        if english_export and trace.type == "pie" and trace.labels is not None:
+            trace.labels = ["Uncategorized" if name == "未分类" else name for name in trace.labels]
     return result
 
 
 _TEXT_METHODS = {"header", "subheader", "title", "caption", "markdown", "text", "write", "info", "error", "warning", "success",
                  "button", "download_button", "checkbox", "toggle", "number_input", "text_input", "text_area", "selectbox", "radio",
-                 "multiselect", "slider", "select_slider", "color_picker", "file_uploader", "expander", "dialog", "spinner", "metric"}
+                 "multiselect", "slider", "select_slider", "color_picker", "file_uploader", "expander", "popover",
+                 "dialog", "spinner", "metric", "toast", "pills", "segmented_control"}
 _CHOICES = {"selectbox", "radio", "multiselect", "select_slider", "pills", "segmented_control"}
 _WIDGETS = {"button", "download_button", "checkbox", "toggle", "number_input", "text_input", "text_area", "selectbox", "radio",
-            "multiselect", "slider", "select_slider", "color_picker", "file_uploader"}
+            "multiselect", "slider", "select_slider", "color_picker", "file_uploader", "pills", "segmented_control"}
 
 
 class LocalizedUI:

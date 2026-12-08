@@ -1,8 +1,27 @@
 """A bounded excerpt of the aligned frame signals that drove cell detection."""
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
 from scipy import sparse
+
+from .io import align_frame
+from .thermo_raw import open_thermo_centroids
+
+
+def align_file_eic(path, experiment, targets, ppm, *, resolution, settings, **selection):
+    """Apply the same extraction parameters to a workflow or a fresh preview."""
+    reuse = settings["reuse_file_centroids"]
+    native = reuse and settings["extraction_method"] == "centroid" and Path(path).suffix.lower() == ".raw"
+    with (open_thermo_centroids(path) if native else nullcontext()) as peaks:
+        return align_frame(
+            experiment, targets, ppm, resolution_200=resolution,
+            prominence_ratio=settings.get("prominence_ratio"), distance=settings.get("peak_distance", 3),
+            extraction_method=settings["extraction_method"], window_reduction=settings["window_reduction"],
+            gaussian_sigma_fraction=settings["gaussian_sigma_fraction"], centroid_match=settings["centroid_match"],
+            centroid_intensity_mode=settings["centroid_intensity_mode"], reuse_file_centroids=reuse,
+            raw_centroid_peaks=peaks, **selection,
+        )
 
 
 def extraction_preview(frame_data, rt_seconds, detection, source_file, *, shared_axis=False, tic=None,

@@ -49,8 +49,19 @@ _association_ui(localize(st), st.session_state.data)
         spec = json.loads(app.get("plotly_chart")[0].proto.spec)
         assert spec["layout"]["meta"]["scmm_density_style"] == style
         assert "Pearson r = " in spec["layout"]["title"]["text"] and "R²" not in spec["layout"]["title"]["text"]
-        assert any(trace.get("name") == "OLS fit" for trace in spec["data"])
+        assert any(trace.get("name") == "线性拟合" for trace in spec["data"])
         assert any(trace.get("fill") == "tonexty" for trace in spec["data"])
+        if style == "Hexbin":
+            app.slider(key="association_density_grid_Hexbin").set_value(12).run()
+            updated = json.loads(app.get("plotly_chart")[0].proto.spec)
+            assert updated["data"][0]["x"] != spec["data"][0]["x"]
+    app.number_input(key="association_contour_bandwidth").set_value(2.4)
+    app.number_input(key="association_contour_bands").set_value(5)
+    app.slider(key="association_contour_cutoff").set_value(15).run()
+    tuned = json.loads(app.get("plotly_chart")[0].proto.spec)
+    assert len(tuned["layout"]["shapes"]) == 5
+    assert tuned["layout"]["shapes"][0]["path"] != spec["layout"]["shapes"][0]["path"]
+    assert app.session_state.association_result[2] is result
     app.checkbox(key="association_contour_fill").uncheck()
     app.checkbox(key="association_contour_points").uncheck().run()
     spec = json.loads(app.get("plotly_chart")[0].proto.spec)
@@ -120,11 +131,17 @@ _association_ui(localize(st), st.session_state.data)
     for fill in ("tozerox", "tozeroy"):
         margins = [trace for trace in spec["data"] if trace.get("fill") == fill]
         assert {trace["name"]: trace["line"]["color"] for trace in margins} == colors
+    app.number_input(key="association_x_bandwidth").set_value(2.).run()
+    tuned = json.loads(app.get("plotly_chart")[0].proto.spec)
+    for fill in ("tozeroy", "tozerox"):
+        before = [trace["y"] for trace in spec["data"] if trace.get("fill") == fill]
+        after = [trace["y"] for trace in tuned["data"] if trace.get("fill") == fill]
+        assert (after != before) == (fill == "tozeroy")
 
     app.checkbox(key="association_show_fit").uncheck().run()
     assert app.session_state.association_result[2][0] is result
     spec = json.loads(app.get("plotly_chart")[0].proto.spec)
-    assert not any(trace.get("name") == "OLS fit" or trace.get("fill") == "tonexty" for trace in spec["data"])
+    assert not any(trace.get("name") == "线性拟合" or trace.get("fill") == "tonexty" for trace in spec["data"])
     app.button(key="numeric_association_export_open").click().run()
     assert app.text_input(key="numeric_association_xlabel").value == "feature · 0"
     app.button(key="numeric_association_export_open").click()

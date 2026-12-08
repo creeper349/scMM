@@ -21,6 +21,10 @@ def test_language_packs_keep_template_placeholders_and_can_be_extended(tmp_path,
     monkeypatch.setenv('SCMM_LANGUAGE_DIR',str(tmp_path))
     assert languages()['fr']['name'] == 'Français'
     assert translate('图片导出', 'fr') == 'Exporter la figure'
+    assert translate('物质注释', 'fr') == 'Compound annotation'
+    (tmp_path / 'en.json').write_text(json.dumps({'code': 'en', 'messages': {'物质注释': 'Annotation'}}), encoding='utf8')
+    assert translate('物质注释', 'en') == 'Annotation'
+    assert translate('图片导出', 'en') == packs['en']['messages']['图片导出']
 
 
 def test_switching_language_preserves_selected_options_and_parameters():

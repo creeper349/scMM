@@ -7,7 +7,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from ..analysis.trends import feature_figure
+from ..analysis.trends import feature_figure, trend_line
 from ..i18n import english_plot_label, tr, translate
 from .density import plotly_density, plotly_scale as _plotly_scale
 
@@ -80,15 +80,13 @@ def feature_plot(
                     row=row,
                     col=1,
                 )
-        fig.add_scatter(
-            x=profile.columns,
-            y=profile.loc[feature],
-            line=dict(color=line, width=2.5),
-            name=tr("总体趋势"),
-            showlegend=False,
-            row=row,
-            col=1,
-        )
+        if len(y):
+            curve = trend_line(profile.loc[feature], x.min(), x.max())
+            fig.add_scatter(
+                x=curve.index, y=curve, mode="markers" if len(curve) == 1 else "lines",
+                marker=dict(color=line), line=dict(color=line, width=2.5),
+                name=tr("总体趋势"), showlegend=False, row=row, col=1,
+            )
         fig.update_xaxes(title_text=axis, automargin=True, row=row, col=1)
         fig.update_yaxes(title_text="Intensity", automargin=True, row=row, col=1)
     fig.update_layout(
@@ -171,11 +169,26 @@ def redraw_features(
     return _save(draw, file_format, dpi, font_family, font_size)
 
 
+def _heatmap_time_edges(heat):
+    x = heat.columns.to_numpy(dtype=float)
+    if bounds := heat.attrs.get("trend_bounds"):
+        start, stop = bounds
+    elif len(x) > 1:
+        start, stop = x[0] - (x[1] - x[0]) / 2, x[-1] + (x[-1] - x[-2]) / 2
+    else:
+        start, stop = x[0] - .5, x[0] + .5
+    return np.r_[start, (x[:-1] + x[1:]) / 2, stop]
+
+
 def cluster_panels(curves, labels, features, names, groups, axis, y_label, cmap, line):
+    line_profiles = curves
+    if bounds := curves.attrs.get("trend_bounds"):
+        centers = np.unique(np.r_[bounds[0], curves.columns.to_numpy(dtype=float), bounds[1]])
+        line_profiles = curves.reindex(columns=centers, method="nearest")
     panels = [
         (
             f"{tr('趋势簇')} {group} (n={int(labels.eq(group).sum())})",
-            curves.loc[labels.eq(group)],
+            line_profiles.loc[labels.eq(group)],
             curves.loc[[key for key in features if labels[key] == group]],
         )
         for group in groups
@@ -220,7 +233,7 @@ def cluster_panels(curves, labels, features, names, groups, axis, y_label, cmap,
         if len(heat):
             fig.add_trace(
                 go.Heatmap(
-                    x=heat.columns,
+                    x=_heatmap_time_edges(heat) if heat.attrs.get("trend_bounds") else heat.columns,
                     y=np.arange(len(heat)),
                     z=heat.to_numpy(),
                     coloraxis="coloraxis",
@@ -267,6 +280,8 @@ def cluster_panels(curves, labels, features, names, groups, axis, y_label, cmap,
         )
         fig.update_xaxes(title_text=axis, automargin=True, row=row)
         fig.update_xaxes(matches="x" if row == 1 else f"x{2 * row - 1}", row=row, col=2)
+        if bounds:
+            fig.update_xaxes(range=list(bounds), row=row)
     fig.update_layout(
         title=tr("趋势聚类"),
         coloraxis=dict(cmin=low, cmax=high, colorscale=_plotly_scale(cmap),
@@ -348,9 +363,7 @@ def redraw_clusters(
                 left.set_ylim(ylim)
             right.set_xlabel(xlabel)
             if len(heat):
-                x = np.asarray(heat.columns, dtype=float)
-                mid = (x[:-1] + x[1:]) / 2
-                edges = np.r_[2 * x[0] - mid[0], mid, 2 * x[-1] - mid[-1]]
+                edges = _heatmap_time_edges(heat)
                 image = right.pcolormesh(
                     edges,
                     np.arange(len(heat) + 1) - 0.5,

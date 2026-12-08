@@ -55,8 +55,12 @@ def render_trends(st, data, terminal):
     value, help_text = _bounded_default("trends.bins", 20, 2, 200)
     bins = b.number_input("趋势分箱数", 2, 200, int(value), help=help_text, key="trend_bins")
     index, help_text = _choice("trends.statistic", ["median", "mean"])
-    statistic = c.selectbox("箱内统计量", ["median", "mean"], index=index, help=help_text, key="trend_stat")
-    spacing = a.selectbox("分箱方式", ["quantile", "equal width"], key="trend_spacing")
+    statistic_names = {"median": "中位数", "mean": "平均值"}
+    statistic = c.selectbox("箱内统计量", list(statistic_names), index=index, help=help_text,
+                            format_func=lambda value: tr(statistic_names[value]), key="trend_stat")
+    spacing_names = {"quantile": "等频分箱", "equal width": "等宽分箱"}
+    spacing = a.selectbox("分箱方式", list(spacing_names), format_func=lambda value: tr(spacing_names[value]),
+                          key="trend_spacing")
     st.caption("不同横轴取值少于分箱数时，直接按实际时间或浓度汇总。")
     scope = (
         id(data),
@@ -86,9 +90,9 @@ def render_trends(st, data, terminal):
         point = a.color_picker("散点颜色", "#365F91", key="trend_point_color", disabled=not show_points)
         gridsize = b.slider("密度网格数", 8, 100, 35, key="trend_grid", disabled=style == "Scatter")
         size = c.slider("趋势散点大小", 1, 80, 12, key="trend_point", disabled=not show_points)
-        source = st.selectbox(
-            "散点着色来源", ["单色", "obs", "feature"], disabled=style != "Scatter", key="trend_colors"
-        )
+        colors_by = {"单色": "单色", "obs": "obs", "feature": "特征强度"}
+        source = st.selectbox("散点着色来源", list(colors_by), format_func=lambda value: tr(colors_by[value]),
+                              disabled=style != "Scatter", key="trend_colors")
         by = None
         if source != "单色":
             by = st.selectbox("散点着色字段", list(data.obs) if source == "obs" else features, key="trend_by",
@@ -157,12 +161,14 @@ def render_trends(st, data, terminal):
 
         return
 
-    method = a.selectbox(
-        "趋势聚类算法", ["average", "complete", "single", "kmeans", "leiden", "louvain"], key="trend_method"
-    )
+    methods = {"average": "平均连接", "complete": "完全连接", "single": "单连接",
+               "kmeans": "K-means", "leiden": "Leiden", "louvain": "Louvain"}
+    method = a.selectbox("趋势聚类算法", list(methods), format_func=lambda value: tr(methods[value]), key="trend_method")
+    distances = {"correlation": "相关距离", "euclidean": "欧氏距离", "cosine": "余弦距离", "cityblock": "曼哈顿距离"}
     metric = b.selectbox(
         "特征趋势距离",
         ["euclidean"] if method == "kmeans" else ["correlation", "euclidean", "cosine", "cityblock"],
+        format_func=lambda value: tr(distances[value]),
         key="trend_distance",
     )
     scale = c.checkbox("逐特征标准化趋势", value=True, key="trend_scale")

@@ -1,4 +1,4 @@
-# SCMM-GUI 0.3.0-fix
+# SCMM-GUI 0.4.0
 
 A local web workbench for CyESI single-cell mass spectrometry, from scan-level signals to annotated cell-by-feature matrices and statistical analysis. The Python package is named `scMM`.
 
@@ -12,19 +12,20 @@ SCMM connects mass-spectral processing with cell-level analysis. It constructs a
 
 ## Download and start
 
-Download [SCMM-GUI-0.3.0-fix.zip](https://github.com/creeper349/scMM/raw/refs/heads/main/release/SCMM-GUI-0.3.0-fix.zip) and extract the complete folder. The distribution contains Python source, configuration files, documentation, and Windows setup and launch scripts. Previous distributions are available in [release/](https://github.com/creeper349/scMM/tree/main/release).
+Download and extract the complete `SCMM-GUI-0.4.0.zip` folder. The distribution contains Python source, configuration files, documentation, and Windows setup and launch scripts. [Download SCMM-GUI 0.4.0](https://github.com/creeper349/scMM/releases/download/v0.4.0/SCMM-GUI-0.4.0.zip) · [SCMM website](https://scmm.org.cn/) · [Previous releases](https://github.com/creeper349/scMM/releases)
 
-This update includes per-file time/frame sliders, valley-bounded centroiding, native multi-file selection, correlation distribution plots, linked spectrum overviews, and Chinese/English language packs. See the [release notes](RELEASE_NOTES_0.3.0-fix.md), [upgrade guide](UPGRADE_TO_0.3.0-fix.md), and [language pack guide](docs/languages.md).
+This update adds composable m/z operations, parallel peak processing, workflow-aligned TIC/EIC previews, and Thermo PRM export with instrument-specific AGC settings. See the [release notes](RELEASE_NOTES_0.4.0.md), [upgrade guide](UPGRADE_TO_0.4.0.md), and [language pack guide](docs/languages.md).
 
 Existing installations can use a matching patch directly in the original software folder.
 
-- [Patch from 0.2.0](https://github.com/creeper349/scMM/raw/refs/heads/main/release/SCMM-GUI-0.3.0-fix-patch-from-0.2.0.zip)
-- [Patch from 0.3.0](https://github.com/creeper349/scMM/raw/refs/heads/main/release/SCMM-GUI-0.3.0-fix-patch-from-0.3.0.zip)
+- [Patch from 0.3.0-fix](https://github.com/creeper349/scMM/releases/download/v0.4.0/SCMM-GUI-0.4.0-patch-from-0.3.0-fix.zip)
+- [Patch from 0.3.0](https://github.com/creeper349/scMM/releases/download/v0.4.0/SCMM-GUI-0.4.0-patch-from-0.3.0.zip)
+- [Patch from 0.2.0](https://github.com/creeper349/scMM/releases/download/v0.4.0/SCMM-GUI-0.4.0-patch-from-0.2.0.zip)
 
 ### Windows quick start
 
 1. Extract the complete release. If Conda is missing, setup downloads official Miniconda and asks you to accept its license before installation.
-2. Open the extracted `SCMM-GUI-0.3.0-fix` folder and run `setup_scmm.cmd`.
+2. Open the extracted `SCMM-GUI-0.4.0` folder and run `setup_scmm.cmd`.
 3. Choose whether to install the optional Thermo RAW reader when prompted. The installer presents the official reader license.
 4. Run `start_scmm.cmd`. Open **http://127.0.0.1:8501** in the browser and keep the launch terminal running during analysis.
 
@@ -54,9 +55,13 @@ See the [Windows installation guide](INSTALL_SCMM_GUI.md) and the [bilingual set
 
 “参数比较与建议”可在相同细胞上逐个试验聚类数、图分辨率或邻居数，以及 DBSCAN 的 `eps` 或 `min_samples`。例如，可固定邻居数，比较多个 Leiden 分辨率，再按最低细胞覆盖率与优先指标选值。页面显示与当前参数的差值和各指标的变化曲线。可将比较表下载为 CSV，也可把任一候选的细胞标签写入新的 `obs` 列。
 
-数据导入默认使用「先叠总谱，再找细胞」流程。展开「编辑处理流程」可切换模板、添加节点和连线。「先找细胞，再叠细胞谱」先用参考离子的 EIC 定位细胞，再在通过参考判定的细胞帧上寻峰。「逐文件寻峰，取候选 m/z 并集」先独立寻峰，再按 ppm 合并质量轴并用这条轴对各文件定量。需要让每个文件沿用各自的候选质量轴时，使用「逐文件寻峰与定量，再合并结果」。
+数据导入默认使用「先找细胞，再提特征」。该流程先用参考离子 EIC 定位细胞，再叠加通过判定的细胞帧、提取候选 m/z 并定量。可从「模板与方法文件」切换内置流程，也可在流程图中添加节点和连线。所有内置流程的 EIC 节点默认使用「每个目标取最近质心」，并启用「复用文件中的质心峰表」。两种质心匹配规则都可以复用峰表。需要从 Profile 重算质心时，EIC 统一对可能命中目标 m/z 窗口的峰做定向计算。
+
+「逐文件寻峰，取候选 m/z 并集」先独立寻峰，再按 ppm 合并质量轴并用这条轴对各文件定量。需要让每个文件沿用各自的候选质量轴时，使用「逐文件寻峰与定量，再合并结果」。
 
 在画布上添加「导入叠加谱」并连接「提取候选 m/z」，或添加「导入 m/z 清单」并直接连接「提取 EIC」的目标 m/z 输入。选中导入节点可上传 CSV、TSV 或 TXT；叠加谱应有 m/z 和强度两列，清单每行一个 m/z。完成提峰后，可以下载各叠加谱、候选或最终特征清单，以及流程生成的候选 m/z 并集。
+
+「并行提峰」默认关闭。开启后可以指定并发数或使用全部逻辑处理器。逐帧叠谱、EIC 提取和逐特征块降噪可使用多个线程，处理文件和流程节点仍按顺序进行。
 
 点击流程图上的节点，在下方修改该节点的参数。参考离子 EIC 和特征 EIC 可以分别选择窗口提取、质心匹配或 Profile 线性插值。「保存流程」将节点、连线、布局和各节点的参数保存为 `.scmm-workflow.json`，「保存参数」将各节点参数单独保存为 `.scmm-params.json`。通过「加载配置」可直接打开两种文件。换批次时在数据导入页选择质谱文件，并为导入节点选择相应的谱图或清单。H5AD 的 `uns["processing_workflow"]` 保留本次流程和生效参数。
 
@@ -80,6 +85,7 @@ See the [Windows installation guide](INSTALL_SCMM_GUI.md) and the [bilingual set
 - Process a single file or a batch using the workflow canvas. Sum spectra across files before peak picking, merge candidate lists into one axis before quantification, or quantify each file on its own axis and merge the results. The cell-first template derives candidate peaks from confirmed cell frames and uses the full eligible frame range to estimate background noise.
 - Use **Save workflow** to save the graph and settings as JSON, or **Save parameters** to save settings for application to an existing graph. Open either file with **Load configuration**. Select the current batch and any external spectrum or m/z list after loading.
 - Set the m/z range, instrument resolution, resampling density, reference ions, baseline windows, and signal thresholds.
+- Peak extraction runs serially by default. **Parallel peak extraction** runs spectrum summing, EIC extraction, and feature denoising with a selected number of workers or all logical CPUs. In the CLI, use `--workers N` or `--workers 0` for all logical CPUs.
 - Combine several reference ions by union or intersection. Reference-ion matching uses the specified ppm tolerance. A confirming reference peak must pass both the baseline ratio and the reference SNR threshold. The reference threshold follows the feature SNR threshold unless set separately. The reference noise floor is used for zero baselines and unavailable reference noise estimates. Review low-confidence candidates in the EIC and manage their inclusion using the `cell_keep_reference_snr` label.
 - For per-frame internal calibration, enable **lock mass correction** on the **Eligible MS frames** node and enter the theoretical m/z of stable background ions. The default search half-width is 20 ppm. Common locks apply to every scan polarity, and positive/negative lists apply to their corresponding MS1 scans. The median of agreeing lock shifts corrects both spectrum summing and frame alignment. Frames with insufficient or conflicting locks retain their acquired mass axis. The preview page shows per-file coverage, hit rates and drift, saved in `uns["lockmass"]`.
 - Preserve `source_file` and the original zero-based `frame_id` for each cell. MS1 supplies the cell-by-feature matrix by default. Clear **Exclude MS2 scans** to include MS2 in spectrum summing and cell extraction. The resulting `obs["ms_level"]` records the original scan level.

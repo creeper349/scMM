@@ -36,7 +36,7 @@ def _fill_color(color, opacity):
     return f"rgba({red},{green},{blue},{opacity})"
 
 
-def _marginals(results, axis, style, bins, log):
+def _marginals(results, axis, style, bins, log, bandwidth=1.):
     """Use one grid across groups and normalize each group to probability density."""
     if style == "None":
         return
@@ -52,6 +52,8 @@ def _marginals(results, axis, style, bins, log):
         from scipy.stats import gaussian_kde
 
         kernels = {name: gaussian_kde(result["points"][axis]) for name, result in results.items()}
+        for kernel in kernels.values():
+            kernel.set_bandwidth(kernel.factor * bandwidth)
         padding = 3 * max(np.sqrt(kernel.covariance[0, 0]) for kernel in kernels.values())
         grid = np.linspace(low - padding, high + padding, 180)
         coord = axis_values(grid, log)
@@ -60,7 +62,8 @@ def _marginals(results, axis, style, bins, log):
 
 
 def association_figure(results, xlabel, ylabel, *, style, cmap, gridsize, filled, contour_points,
-                       show_fit, log_x, log_y, x_distribution, y_distribution, bins):
+                       show_fit, log_x, log_y, x_distribution, y_distribution, bins,
+                       contour_bandwidth=1.2, contour_bands=8, contour_cutoff=.07, x_bandwidth=1., y_bandwidth=1.):
     top, right = x_distribution != "None", y_distribution != "None"
     main = 2 if top else 1
     overlay = len(results) > 1
@@ -75,7 +78,8 @@ def association_figure(results, xlabel, ylabel, *, style, cmap, gridsize, filled
         points = next(iter(results.values()))["points"]
         colorbar = dict(x=1.02, len=.75 if top else .9, y=.39 if top else .5)
         plotly_density(figure, points.x, points.y, style=style, gridsize=gridsize, cmap=cmap, filled=filled,
-                       row=main, colorbar=colorbar, log_x=log_x, log_y=log_y)
+                       row=main, colorbar=colorbar, log_x=log_x, log_y=log_y, contour_bandwidth=contour_bandwidth,
+                       contour_bands=contour_bands, contour_cutoff=contour_cutoff)
 
     for name, result, point_color, fit_color in _series_style(results):
         fit, points = result["line"], result["points"]
@@ -100,11 +104,11 @@ def association_figure(results, xlabel, ylabel, *, style, cmap, gridsize, filled
                                legendgroup=name, showlegend=not overlay, hoverinfo="skip",
                                line=dict(color=fit_color, width=2.2, dash="solid" if overlay else "dash"), row=main, col=1)
 
-    for name, coord, density, color in _marginals(results, "x", x_distribution, bins, log_x):
+    for name, coord, density, color in _marginals(results, "x", x_distribution, bins, log_x, x_bandwidth):
         figure.add_scatter(x=coord, y=density, mode="lines", name=name, legendgroup=name, showlegend=False,
                            fill="tozeroy", fillcolor=_fill_color(color, .23), line=dict(color=color, width=1.5),
                            hovertemplate="%{x:.5g}<br>Density: %{y:.4g}<extra>%{fullData.name}</extra>", row=1, col=1)
-    for name, coord, density, color in _marginals(results, "y", y_distribution, bins, log_y):
+    for name, coord, density, color in _marginals(results, "y", y_distribution, bins, log_y, y_bandwidth):
         figure.add_scatter(x=density, y=coord, mode="lines", name=name, legendgroup=name, showlegend=False,
                            fill="tozerox", fillcolor=_fill_color(color, .23), line=dict(color=color, width=1.5),
                            hovertemplate="%{y:.5g}<br>Density: %{x:.4g}<extra>%{fullData.name}</extra>", row=main, col=2)
@@ -143,7 +147,8 @@ def association_figure(results, xlabel, ylabel, *, style, cmap, gridsize, filled
 def redraw_association(figure, results, *, style, gridsize, filled, contour_points, show_fit, log_x, log_y,
                        x_distribution, y_distribution, bins, file_format="svg", width=8, height=6, dpi=300,
                        font_family="Arial", font_size=10, title="", xlabel="", ylabel="", cmap="viridis",
-                       marker_size=20, line_width=1.5, alpha=.6, marker="o", legend=True, grid=True, **_):
+                       marker_size=20, line_width=1.5, alpha=.6, marker="o", legend=True, grid=True,
+                       contour_bandwidth=1.2, contour_bands=8, contour_cutoff=.07, x_bandwidth=1., y_bandwidth=1., **_):
     from matplotlib.figure import Figure
 
     top, right = x_distribution != "None", y_distribution != "None"
@@ -166,7 +171,8 @@ def redraw_association(figure, results, *, style, gridsize, filled, contour_poin
             points = next(iter(results.values()))["points"]
             colorbar_axis = canvas.add_subplot(slots[int(top), 2]) if separate_colorbar else None
             matplotlib_density(ax, points.x, points.y, style=style, gridsize=gridsize, cmap=cmap, filled=filled,
-                               log_x=log_x, log_y=log_y, colorbar_axis=colorbar_axis)
+                               log_x=log_x, log_y=log_y, colorbar_axis=colorbar_axis, contour_bandwidth=contour_bandwidth,
+                               contour_bands=contour_bands, contour_cutoff=contour_cutoff)
         else:
             ax.set_axisbelow(True)
             ax.grid(color="#ebeff3", linewidth=.7)
@@ -188,13 +194,13 @@ def redraw_association(figure, results, *, style, gridsize, filled, contour_poin
                 ax.plot(x_fit, axis_values(fit.fit, log_y), color=fit_color, linewidth=line_width,
                         linestyle="-" if overlay else "--", label=None if overlay else "OLS fit", zorder=4)
         if top:
-            for _, coord, density, color in _marginals(results, "x", x_distribution, bins, log_x):
+            for _, coord, density, color in _marginals(results, "x", x_distribution, bins, log_x, x_bandwidth):
                 top_ax.fill_between(coord, density, color=color, alpha=.23, linewidth=0)
                 top_ax.plot(coord, density, color=color, lw=line_width)
             top_ax.set_ylim(bottom=0)
             top_ax.set_axis_off()
         if right:
-            for _, coord, density, color in _marginals(results, "y", y_distribution, bins, log_y):
+            for _, coord, density, color in _marginals(results, "y", y_distribution, bins, log_y, y_bandwidth):
                 right_ax.fill_betweenx(coord, density, color=color, alpha=.23, linewidth=0)
                 right_ax.plot(density, coord, color=color, lw=line_width)
             right_ax.set_xlim(left=0)

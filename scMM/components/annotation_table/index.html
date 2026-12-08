@@ -49,7 +49,9 @@ function draw(){
 }
 window.addEventListener('message',e=>{if(e.data.type!=='streamlit:render')return;
  const incoming=e.data.args;if(data&&data.dataset!==incoming.dataset){viewport.scrollTop=0;viewport.scrollLeft=0}
- data=incoming;pending='';space.style.width=data.columns.reduce((s,c)=>s+c.width,0)+'px';space.style.height=(34+data.total*34)+'px';cells.style.width=space.style.width;cells.style.height=space.style.height;draw();send('streamlit:setFrameHeight',{height:548})});
+ data=incoming;pending='';space.style.width=data.columns.reduce((s,c)=>s+c.width,0)+'px';space.style.height=(34+data.total*34)+'px';cells.style.width=space.style.width;cells.style.height=space.style.height;
+ if(Number.isInteger(data.scroll_to))viewport.scrollTop=data.scroll_to*34;
+ draw();send('streamlit:setFrameHeight',{height:548})});
 viewport.addEventListener('scroll',()=>{if(!document.querySelector('input[type=text]:focus'))draw()});window.addEventListener('resize',draw);
 send('streamlit:componentReady',{apiVersion:1});send('streamlit:setFrameHeight',{height:548});
 </script></body></html>
